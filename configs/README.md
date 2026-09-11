@@ -65,6 +65,13 @@ Evaluate an old checkpoint by passing its path directly to `scripts/evaluate.py`
 | `mobile/mx13_xrd_ctm.yaml` | — | Full clean XRD-CTM with CNN, unidirectional Mamba, and peak/gap Transformer |
 | `mobile/mx14_peakset_ls.yaml` | — | PeakSet gated fusion with label-smoothed CE |
 | `mobile/mx15_xrd_ctm_ls.yaml` | — | XRD-CTM with label-smoothed CE and auxiliary branch losses |
+| `mobile/mx16_peak_stats.yaml` | — | E1: mx03 with a zero-initialized local peak-statistics residual |
+| `mobile/mx17_conv_control.yaml` | — | E2: near-parameter-matched learned convolution residual control |
+| `mobile/mx18_mild_broaden.yaml` | — | E3: unchanged mx03 with mild training-only peak broadening |
+
+For the controlled E1/E2/E3 protocol and validation-only commands, see
+`experiments/mx16_mx18.md` at the repository root. These three configs keep
+mx03's backbone, optimizer, loss, seed, early stopping, and checkpoint monitor.
 
 Run selected configs explicitly:
 

@@ -19,6 +19,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .signal_residual import LocalSignalResidual1D
+
 try:
     from mamba_ssm import Mamba as _MambaSSM
     _MambaSSM_IMPORT_ERROR = None
@@ -1508,6 +1510,7 @@ class _LearnedDownsampleMambaBranch(nn.Module):
         token_mixer: dict | None = None,
         position_encoding: dict | None = None,
         pooling: dict | None = None,
+        signal_residual: dict | None = None,
         theta_start: float = 5.0,
         theta_end: float = 90.0,
         theta_min: float = 5.0,
@@ -1608,6 +1611,18 @@ class _LearnedDownsampleMambaBranch(nn.Module):
         if actual_length <= 0:
             raise ValueError("learned downsample frontend produced non-positive token length")
         self.token_length = actual_length
+        residual_cfg = dict(signal_residual or {})
+        self.signal_residual = None
+        if bool(residual_cfg.get("enabled", False)):
+            with torch.random.fork_rng(devices=[]):
+                self.signal_residual = LocalSignalResidual1D(
+                    signal_length=self.branch_length,
+                    token_length=self.token_length,
+                    out_dim=int(d_model),
+                    mode=str(residual_cfg.get("mode", "peak_stats")),
+                    hidden_dim=int(residual_cfg.get("hidden_dim", 32)),
+                    init_scale=float(residual_cfg.get("init_scale", 0.0)),
+                )
         position_cfg = dict(position_encoding or {})
         self.position_encoding = (
             _AnglePositionEncoding(
@@ -1698,6 +1713,8 @@ class _LearnedDownsampleMambaBranch(nn.Module):
                 f"expected {self.token_length}"
             )
         tokens = seq.transpose(1, 2)
+        if self.signal_residual is not None:
+            tokens = tokens + self.signal_residual(x).to(dtype=tokens.dtype)
         tokens = self.token_norm(tokens)
         if self.position_encoding is not None:
             tokens = self.position_encoding(tokens)
@@ -2080,6 +2097,7 @@ class DualPlaneMambaClassifier(nn.Module):
         projection_normalize: bool = True,
         mamba: dict | None = None,
         peak_branch: dict | None = None,
+        downsample_signal_residual: dict | None = None,
     ) -> None:
         super().__init__()
         if not use_sa and not use_wa:
@@ -2163,6 +2181,13 @@ class DualPlaneMambaClassifier(nn.Module):
             mamba_layers: int,
             frontend: str,
         ) -> nn.Module:
+            if (
+                bool((downsample_signal_residual or {}).get("enabled", False))
+                and frontend != "learned_downsample"
+            ):
+                raise ValueError(
+                    "downsample_signal_residual requires frontend=learned_downsample"
+                )
             if frontend == "learned_downsample":
                 channels = _as_tuple(downsample_channels)
                 if len(channels) != 3:
@@ -2185,6 +2210,7 @@ class DualPlaneMambaClassifier(nn.Module):
                     token_mixer=downsample_token_mixer,
                     position_encoding=downsample_position_encoding,
                     pooling=downsample_pooling,
+                    signal_residual=downsample_signal_residual,
                     theta_start=float(theta_range[0]),
                     theta_end=float(theta_range[1]),
                     theta_min=self.theta_min,
