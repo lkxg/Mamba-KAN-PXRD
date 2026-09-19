@@ -522,6 +522,8 @@ class _MobileXRDTokenBlock(nn.Module):
         mamba_ngroups: int | None,
         mamba_chunk_size: int | None,
         mamba_bidirectional: bool,
+        global_enabled: bool = True,
+        local_enabled: bool = True,
     ) -> None:
         super().__init__()
         d_model = int(d_model)
@@ -546,6 +548,13 @@ class _MobileXRDTokenBlock(nn.Module):
         self.global_channels = global_channels
         self.local_channels = local_channels
         self.identity_channels = identity_channels
+        self.global_enabled = bool(global_enabled)
+        self.local_enabled = bool(local_enabled)
+        global_wavelet_cfg = dict(global_wavelet or {})
+        if not self.global_enabled and bool(global_wavelet_cfg.get("enabled", False)):
+            raise ValueError("global_wavelet requires global_enabled=True")
+        if not self.local_enabled and use_wavelet:
+            raise ValueError("use_wavelet requires local_enabled=True")
         self.norm = nn.LayerNorm(d_model)
         self.global_mixer = _MambaSequenceMixer(
             global_channels,
@@ -559,8 +568,7 @@ class _MobileXRDTokenBlock(nn.Module):
             ngroups=mamba_ngroups,
             chunk_size=mamba_chunk_size,
             bidirectional=mamba_bidirectional,
-        )
-        global_wavelet_cfg = dict(global_wavelet or {})
+        ) if self.global_enabled else nn.Identity()
         self.global_wavelet = (
             _HaarWTEBranch1D(
                 global_channels,
@@ -578,7 +586,7 @@ class _MobileXRDTokenBlock(nn.Module):
         ]
         local_branches: list[nn.Module] = []
         for split_channels, kernel_size in zip(self.local_splits, local_kernels):
-            if split_channels <= 0:
+            if split_channels <= 0 or not self.local_enabled:
                 continue
             local_branches.append(nn.Sequential(
                 nn.Conv1d(
@@ -597,7 +605,7 @@ class _MobileXRDTokenBlock(nn.Module):
             nn.Conv1d(local_channels, local_channels, kernel_size=1, bias=False),
             nn.BatchNorm1d(local_channels),
             nn.GELU(),
-        )
+        ) if self.local_enabled else nn.Identity()
         self.wavelet = (
             _RickerHighFreqBranch1D(local_channels, kernels=wavelet_kernels)
             if use_wavelet
@@ -610,7 +618,7 @@ class _MobileXRDTokenBlock(nn.Module):
 
     @property
     def actual_backend(self) -> str:
-        return self.global_mixer.actual_backend
+        return self.global_mixer.actual_backend if self.global_enabled else "none"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         residual = x
@@ -624,15 +632,17 @@ class _MobileXRDTokenBlock(nn.Module):
         global_out = self.global_mixer(global_tokens)
         if self.global_wavelet is not None:
             global_out = global_out + self.global_wavelet(global_tokens)
-        local_seq = local_tokens.transpose(1, 2)
-        local_parts = torch.split(local_seq, self.local_splits, dim=1)
-        local_seq = torch.cat([
-            branch(part)
-            for branch, part in zip(self.local_branches, local_parts)
-        ], dim=1)
-        local_seq = self.local_project(local_seq)
-        local_seq = self.wavelet(local_seq)
-        local_out = local_seq.transpose(1, 2)
+        local_out = local_tokens
+        if self.local_enabled:
+            local_seq = local_tokens.transpose(1, 2)
+            local_parts = torch.split(local_seq, self.local_splits, dim=1)
+            local_seq = torch.cat([
+                branch(part)
+                for branch, part in zip(self.local_branches, local_parts)
+            ], dim=1)
+            local_seq = self.local_project(local_seq)
+            local_seq = self.wavelet(local_seq)
+            local_out = local_seq.transpose(1, 2)
 
         parts = [global_out, local_out]
         if identity_tokens is not None:
@@ -665,12 +675,18 @@ class _MobileXRDTokenMixer(nn.Module):
         mamba_ngroups: int | None = None,
         mamba_chunk_size: int | None = None,
         mamba_bidirectional: bool = False,
+        global_enabled: bool = True,
+        local_enabled: bool = True,
+        norm_when_empty: bool = False,
     ) -> None:
         super().__init__()
         self.num_layers = int(num_layers)
+        self.norm_when_empty = bool(norm_when_empty)
         if self.num_layers <= 0:
             self.blocks = nn.ModuleList()
             self.actual_backend = "none"
+            if self.norm_when_empty:
+                self.norm = nn.LayerNorm(int(d_model))
             return
         blocks = [
             _MobileXRDTokenBlock(
@@ -692,6 +708,8 @@ class _MobileXRDTokenMixer(nn.Module):
                 mamba_ngroups=mamba_ngroups,
                 mamba_chunk_size=mamba_chunk_size,
                 mamba_bidirectional=mamba_bidirectional,
+                global_enabled=global_enabled,
+                local_enabled=local_enabled,
             )
             for _ in range(self.num_layers)
         ]
@@ -702,7 +720,7 @@ class _MobileXRDTokenMixer(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for block in self.blocks:
             x = block(x)
-        if self.num_layers > 0:
+        if self.num_layers > 0 or self.norm_when_empty:
             x = self.norm(x)
         return x
 
@@ -1644,6 +1662,9 @@ class _LearnedDownsampleMambaBranch(nn.Module):
         token_mixer_cfg = dict(token_mixer or {})
         token_mixer_name = str(token_mixer_cfg.get("name", "mamba")).lower()
         if token_mixer_name in {"mamba", "full_mamba"}:
+            mobile_options = {"global_enabled", "local_enabled", "norm_when_empty"}
+            if mobile_options.intersection(token_mixer_cfg):
+                raise ValueError("MobileXRD ablation options require a MobileXRD token mixer")
             self.mixer = _MambaSequenceMixer(
                 int(d_model),
                 num_layers=mamba_layers,
@@ -1678,6 +1699,9 @@ class _LearnedDownsampleMambaBranch(nn.Module):
                 mamba_ngroups=mamba_ngroups,
                 mamba_chunk_size=mamba_chunk_size,
                 mamba_bidirectional=mamba_bidirectional,
+                global_enabled=bool(token_mixer_cfg.get("global_enabled", True)),
+                local_enabled=bool(token_mixer_cfg.get("local_enabled", True)),
+                norm_when_empty=bool(token_mixer_cfg.get("norm_when_empty", False)),
             )
         else:
             raise ValueError(
