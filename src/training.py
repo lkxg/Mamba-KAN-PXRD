@@ -545,7 +545,7 @@ def train_one_epoch(
                 rare_lookup[list(rare_classes)] = True
             rare_mask = rare_lookup[y]
             rare_total += rare_mask.sum()
-            rare_correct1 += top1_hits[rare_mask].sum()
+            rare_correct1 += (top1_hits & rare_mask).sum()
 
     return StepStats(
         loss=float(total_loss.item()) / max(n, 1),
@@ -611,8 +611,8 @@ def evaluate(
         if class_total is None:
             class_total = torch.zeros(num_classes, dtype=torch.int64, device=device)
             class_correct1 = torch.zeros(num_classes, dtype=torch.int64, device=device)
-        class_total += torch.bincount(y, minlength=num_classes)
-        class_correct1 += torch.bincount(y[top1_hits], minlength=num_classes)
+        class_total.scatter_add_(0, y, torch.ones_like(y))
+        class_correct1.scatter_add_(0, y, top1_hits.to(torch.int64))
         if rare_classes:
             if rare_lookup is None:
                 rare_lookup = torch.zeros(
@@ -623,7 +623,7 @@ def evaluate(
                 rare_lookup[list(rare_classes)] = True
             rare_mask = rare_lookup[y]
             rare_total += rare_mask.sum()
-            rare_correct1 += top1_hits[rare_mask].sum()
+            rare_correct1 += (top1_hits & rare_mask).sum()
 
     return StepStats(
         loss=float(total_loss.item()) / max(n, 1),

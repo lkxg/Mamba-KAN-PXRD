@@ -5,7 +5,9 @@ Structures/
 splits/
 papers/
 mypapers/
+analysis/
 
+.qoder
 # Outputs
 checkpoints/
 runs/

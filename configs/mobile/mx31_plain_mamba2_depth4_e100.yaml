@@ -1,0 +1,105 @@
+experiment:
+  name: mx31_plain_mamba2_depth4_e100
+  seed: 42
+
+data:
+  root: dataset
+  splits_csv: splits/splits.csv
+  task: space_group
+  batch_size: 64
+  num_workers: 4
+  prefetch_factor: 4
+  pin_memory: true
+
+model:
+  name: dual_plane_mamba
+  dual_plane_mamba:
+    frontend: learned_downsample
+    wa_range: [5.0, 90.0]
+    use_sa: false
+    use_wa: true
+    d_model: 128
+    downsample_channels: [64, 128, 256]
+    downsample_kernels: [7, 4, 4]
+    downsample_strides: [2, 2, 2]
+    downsample_paddings: [3, 1, 1]
+    downsample_blocks_per_stage: [2, 2]
+    downsample_token_mixer:
+      name: mamba
+    downsample_pooling:
+      name: mean
+    token_dropout: 0.05
+    branch_dropout: 0.1
+    head: mlp
+    head_hidden: [512]
+    head_dropout: 0.1
+    mamba:
+      backend: mamba2_ssm
+      wa_layers: 4
+      d_state: 32
+      d_conv: 4
+      expand: 2
+      headdim: 64
+      chunk_size: 256
+      dropout: 0.05
+
+optim:
+  name: adamw
+  lr: 3.0e-4
+  weight_decay: 1.0e-3
+  betas: [0.9, 0.999]
+
+scheduler:
+  name: cosine
+  warmup_epochs: 20
+
+train:
+  epochs: 100
+  grad_clip: 1.0
+  drop_last: true
+
+early_stopping:
+  enabled: true
+  patience: 15
+  min_delta: 0.0
+  start_epoch: 60
+
+logging:
+  wandb:
+    enabled: true
+    project: mamba-kan-pxrd
+    entity: null
+    mode: online
+    group: mixer_ablation_e100
+    job_type: train
+    tags: [mx31_plain_mamba2_depth4_e100, mixer-ablation, full-width-mamba2, layers4, batch64, epochs100, seed42]
+    notes: "Shared mx27 frontend and MLP head with four full-width 128-channel Mamba2 residual blocks, no parallel local token branches. mx30/mx31/mx32 differ only in depth and experiment metadata. The hybrid mx27/mx33 Mamba paths use 96 channels, so cross-family comparisons are not parameter-matched."
+    dir: wandb
+    save_code: true
+
+loss:
+  name: label_smoothing
+  label_smoothing: 0.05
+
+sampler:
+  name: none
+
+metrics:
+  rare_min_train_count: 1
+  rare_max_train_count: 100
+
+performance:
+  tf32: true
+  cudnn_benchmark: true
+  matmul_precision: high
+  compile: false
+  compile_mode: default
+
+checkpoint:
+  out_dir: checkpoints
+  save_best: true
+  monitor: val_balanced_acc1_macro
+  mode: max
+  balanced_metric:
+    acc1_weight: 0.5
+    macro_acc1_weight: 0.5

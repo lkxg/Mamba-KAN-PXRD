@@ -68,6 +68,7 @@ Evaluate an old checkpoint by passing its path directly to `scripts/evaluate.py`
 | `mobile/mx16_peak_stats.yaml` | — | E1: mx03 with a zero-initialized local peak-statistics residual |
 | `mobile/mx17_conv_control.yaml` | — | E2: near-parameter-matched learned convolution residual control |
 | `mobile/mx18_mild_broaden.yaml` | — | E3: unchanged mx03 with mild training-only peak broadening |
+| `mobile/mx25_stride16_b256.yaml` | — | mx03 with strides [2, 2, 4] and batch size 256, producing 677 tokens from 10,824 points |
 
 For the controlled E1/E2/E3 protocol and validation-only commands, see
 `experiments/mx16_mx18.md` at the repository root. These three configs keep

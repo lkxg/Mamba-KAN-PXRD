@@ -263,6 +263,7 @@ def build_optimizer(
         weight_decay=float(optim_cfg.get("weight_decay", 0.0)),
         betas=tuple(optim_cfg.get("betas", [0.9, 0.999])),
         eps=float(optim_cfg.get("eps", 1e-8)),
+        fused=optim_cfg.get("fused"),
     )
 
 

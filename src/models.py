@@ -524,6 +524,7 @@ class _MobileXRDTokenBlock(nn.Module):
         mamba_bidirectional: bool,
         global_enabled: bool = True,
         local_enabled: bool = True,
+        merge_local_norm: bool = False,
     ) -> None:
         super().__init__()
         d_model = int(d_model)
@@ -588,19 +589,22 @@ class _MobileXRDTokenBlock(nn.Module):
         for split_channels, kernel_size in zip(self.local_splits, local_kernels):
             if split_channels <= 0 or not self.local_enabled:
                 continue
-            local_branches.append(nn.Sequential(
-                nn.Conv1d(
-                    split_channels,
-                    split_channels,
-                    kernel_size=kernel_size,
-                    padding=kernel_size // 2,
-                    groups=split_channels,
-                    bias=False,
-                ),
-                nn.BatchNorm1d(split_channels),
-                nn.GELU(),
-            ))
+            layers = [nn.Conv1d(
+                split_channels,
+                split_channels,
+                kernel_size=kernel_size,
+                padding=kernel_size // 2,
+                groups=split_channels,
+                bias=False,
+            )]
+            if not merge_local_norm:
+                layers.extend([nn.BatchNorm1d(split_channels), nn.GELU()])
+            local_branches.append(nn.Sequential(*layers))
         self.local_branches = nn.ModuleList(local_branches)
+        self.local_postprocess = (
+            nn.Sequential(nn.BatchNorm1d(local_channels), nn.GELU())
+            if merge_local_norm and self.local_enabled else nn.Identity()
+        )
         self.local_project = nn.Sequential(
             nn.Conv1d(local_channels, local_channels, kernel_size=1, bias=False),
             nn.BatchNorm1d(local_channels),
@@ -640,6 +644,7 @@ class _MobileXRDTokenBlock(nn.Module):
                 branch(part)
                 for branch, part in zip(self.local_branches, local_parts)
             ], dim=1)
+            local_seq = self.local_postprocess(local_seq)
             local_seq = self.local_project(local_seq)
             local_seq = self.wavelet(local_seq)
             local_out = local_seq.transpose(1, 2)
@@ -677,6 +682,7 @@ class _MobileXRDTokenMixer(nn.Module):
         mamba_bidirectional: bool = False,
         global_enabled: bool = True,
         local_enabled: bool = True,
+        merge_local_norm: bool = False,
         norm_when_empty: bool = False,
     ) -> None:
         super().__init__()
@@ -710,6 +716,7 @@ class _MobileXRDTokenMixer(nn.Module):
                 mamba_bidirectional=mamba_bidirectional,
                 global_enabled=global_enabled,
                 local_enabled=local_enabled,
+                merge_local_norm=merge_local_norm,
             )
             for _ in range(self.num_layers)
         ]
@@ -1662,7 +1669,7 @@ class _LearnedDownsampleMambaBranch(nn.Module):
         token_mixer_cfg = dict(token_mixer or {})
         token_mixer_name = str(token_mixer_cfg.get("name", "mamba")).lower()
         if token_mixer_name in {"mamba", "full_mamba"}:
-            mobile_options = {"global_enabled", "local_enabled", "norm_when_empty"}
+            mobile_options = {"global_enabled", "local_enabled", "merge_local_norm", "norm_when_empty"}
             if mobile_options.intersection(token_mixer_cfg):
                 raise ValueError("MobileXRD ablation options require a MobileXRD token mixer")
             self.mixer = _MambaSequenceMixer(
@@ -1701,6 +1708,7 @@ class _LearnedDownsampleMambaBranch(nn.Module):
                 mamba_bidirectional=mamba_bidirectional,
                 global_enabled=bool(token_mixer_cfg.get("global_enabled", True)),
                 local_enabled=bool(token_mixer_cfg.get("local_enabled", True)),
+                merge_local_norm=bool(token_mixer_cfg.get("merge_local_norm", False)),
                 norm_when_empty=bool(token_mixer_cfg.get("norm_when_empty", False)),
             )
         else:

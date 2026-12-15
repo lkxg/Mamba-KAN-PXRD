@@ -1,0 +1,112 @@
+experiment:
+  name: mx28_frontend_only_e100
+  seed: 42
+
+data:
+  root: dataset
+  splits_csv: splits/splits.csv
+  task: space_group
+  batch_size: 64
+  num_workers: 4
+  prefetch_factor: 4
+  pin_memory: true
+
+model:
+  name: dual_plane_mamba
+  dual_plane_mamba:
+    frontend: learned_downsample
+    wa_range: [5.0, 90.0]
+    use_sa: false
+    use_wa: true
+    d_model: 128
+    downsample_channels: [64, 128, 256]
+    downsample_kernels: [7, 4, 4]
+    downsample_strides: [2, 2, 2]
+    downsample_paddings: [3, 1, 1]
+    downsample_blocks_per_stage: [2, 2]
+    downsample_token_mixer:
+      name: mobilexrd_lite
+      norm_when_empty: true
+      global_channels: 96
+      local_channels: 32
+      identity_channels: 0
+      local_kernels: [5, 11, 21]
+      dropout: 0.05
+      use_wavelet: false
+    downsample_pooling:
+      name: mean
+    token_dropout: 0.05
+    branch_dropout: 0.1
+    head: mlp
+    head_hidden: [512]
+    head_dropout: 0.1
+    mamba:
+      backend: mamba2_ssm
+      wa_layers: 0
+      d_state: 32
+      d_conv: 4
+      expand: 2
+      headdim: 64
+      chunk_size: 256
+      dropout: 0.05
+
+optim:
+  name: adamw
+  lr: 3.0e-4
+  weight_decay: 1.0e-3
+  betas: [0.9, 0.999]
+
+scheduler:
+  name: cosine
+  warmup_epochs: 20
+
+train:
+  epochs: 100
+  grad_clip: 1.0
+  drop_last: true
+
+early_stopping:
+  enabled: true
+  patience: 15
+  min_delta: 0.0
+  start_epoch: 60
+
+logging:
+  wandb:
+    enabled: true
+    project: mamba-kan-pxrd
+    entity: null
+    mode: online
+    group: mixer_ablation_e100
+    job_type: train
+    tags: [mx28_frontend_only_e100, mixer-ablation, frontend-only, no-mamba, batch64, epochs100, seed42]
+    notes: "Shared mx27 convolutional frontend with zero hybrid blocks. Retains the mixer output LayerNorm, mean pooling and MLP head. No Mamba or local token blocks are instantiated; compares the value of the entire mixer stack."
+    dir: wandb
+    save_code: true
+
+loss:
+  name: label_smoothing
+  label_smoothing: 0.05
+
+sampler:
+  name: none
+
+metrics:
+  rare_min_train_count: 1
+  rare_max_train_count: 100
+
+performance:
+  tf32: true
+  cudnn_benchmark: true
+  matmul_precision: high
+  compile: false
+  compile_mode: default
+
+checkpoint:
+  out_dir: checkpoints
+  save_best: true
+  monitor: val_balanced_acc1_macro
+  mode: max
+  balanced_metric:
+    acc1_weight: 0.5
+    macro_acc1_weight: 0.5
