@@ -65,17 +65,15 @@ number of grid points (8 in these runs), which is difficult to fit for the 103
 space groups with ≤100 training samples. This is reported as a negative result
 rather than removed.
 
-**Sparse peak reasoning is the most promising direction.** The two architectures
-that encode Bragg peaks as explicit tokens — `mx14_peakset_ls` (PeakSet gated
-fusion) and `mx15_xrd_ctm_ls` (CNN + Mamba + peak/gap Transformer) — achieve the
-best macro-F1 and competitive rare-class accuracy. This is the part of the design
-that is specific to crystallography rather than transferred from vision.
+**The benefit of explicit peak positions remains unproven.** `mx14_peakset_ls`
+trailed `mx03_no_identity` on top-1 and macro-F1. `mx15_xrd_ctm_ls` had slightly
+higher macro-F1 but lower top-1. These single-seed runs do not isolate the
+contribution of peak positions from other changes in architecture.
 
 **Long-tail methods trade top-1 for rare-class accuracy, sharply.** Logit-adjusted
 cross entropy with τ=1.0 (`mx12_la_physaug`) produced the best rare-class accuracy
-in the entire study (55.7%) but collapsed overall top-1 to 14.1%. τ was not swept;
-a post-hoc adjustment sweep over a trained checkpoint is the natural next step and
-requires no retraining.
+in the entire study (55.7%) but collapsed overall top-1 to 14.1%. This run also
+used uniform label smoothing. Post-hoc adjustment is not equivalent to retraining.
 
 ---
 
@@ -290,12 +288,14 @@ There is no single winner, and the gaps among the top MobileXRD variants
 (0.8336 / 0.8318 / 0.8292) are within the range that a second seed could plausibly
 reorder.
 
-`mx12_la_physaug` is the clearest illustration of the long-tail trade-off:
-training with logit-adjusted CE at τ=1.0 moved the decision boundary so far
-toward rare classes that overall accuracy collapsed, while rare-class accuracy
-became the best observed. Despite the config ID, signal augmentation is disabled
-in this run — it is the architecture-and-loss control described in its config
-notes.
+Historical `mx12_la_physaug` combined τ=1 with 0.05 uniform label smoothing and
+no signal augmentation. Smoothing gives every class a probability floor that
+can amplify rare-class raw scores after removing the training prior. The run
+does not isolate the effect of τ. Current mx12 and mx13 disable smoothing.
+
+The table reports historical 230-class macro-F1, not reruns on the deduplicated
+split. New `macro_f1` averages over classes present in ground truth;
+`macro_f1_all` retains the all-class denominator. Both predict over all 230 groups.
 
 `mx13_xrd_ctm` has a config but no result row.
 
@@ -323,22 +323,34 @@ python analysis/scripts/preprocess.py
 # 2. Generate the stratified split (writes splits/splits.csv).
 python scripts/make_splits.py
 
-# 3. Train a single config.
-python scripts/train.py --config configs/mobile/mx03_no_identity.yaml
+# 3. Remove exact duplicate spectra and conflicting groups without moving retained rows.
+python scripts/make_splits.py --deduplicate-from splits/splits.csv
+python scripts/train.py --config configs/mobile/mx38_mixed_depth4.yaml
 
-# 4. Evaluate a checkpoint. Writes metrics.json, per-class CSVs, and a
-#    normalized confusion matrix to <checkpoint dir>/eval_plots/.
-python scripts/evaluate.py --checkpoint checkpoints/<run>/best.pt
+# 4. Validation is the default; outputs go to <checkpoint dir>/eval_plots/val/.
+#    Explicitly select --split test only after freezing the model.
+python scripts/evaluate.py --checkpoint checkpoints/<run>/best.pt --split val
 
-# 5. Or run several configs end to end, appending rows to experiments/results.md.
+# 5. The batch runner trains and validates by default. Pass --with-test only after freezing configs.
 python scripts/run_experiments.py --configs \
   configs/main/m01_mamba.yaml \
   configs/mobile/mx03_no_identity.yaml
 ```
 
-Useful flags: `evaluate.py --split val` to keep the test set frozen,
-`--only-rare` to evaluate only rare-class samples, and `--max-samples N` for a
-smoke test.
+For ordinary CE checkpoints, add `--split val --tau-sweep --val-splits splits/simpod_dedup.csv`
+to scan `logits - τ log π` on a deduplicated subset of the original validation rows.
+The prior π comes from the checkpoint's training split. Use `--only-rare` or
+`--max-samples N` separately, not with a sweep. Exact spectrum deduplication does
+not rule out similar structures across splits.
+
+mx27_clean_dedup, mx38, mx39 and mx42 use 5 warmup epochs and early stopping
+with start_epoch=30, patience=10 and min_delta=0.0001. They save `best.pt`
+(clean validation score), `best_robust.pt` (the same score on fixed perturbed
+validation), and atomic epoch-boundary `last.pt` files. Use the original code
+snapshot with `python scripts/train.py --resume <run>/last.pt` to restore the
+optimizer, schedule position, patience and random streams. An unfinished epoch
+is replayed. `--stop-after-epoch N` pauses without changing the schedule;
+CUDA kernels do not guarantee bitwise reproducibility.
 
 ## Repository layout
 
@@ -353,9 +365,9 @@ analysis/       preprocessing, dataset statistics, distribution plots
 tests/          unittest suite (currently covers XRD-CTM only)
 ```
 
-Configs use short globally unique IDs; the YAML filename stem,
-`experiment.name`, and the primary W&B tag are identical. `configs/README.md`
-maps each retained config to its historical ID.
+New configs share a filename, run name and primary W&B tag. Historical mx27
+retains its filename and `_e100` run-name suffix. See `configs/README.md` for
+identifiers and matched-control protocols.
 
 ## Experimental Protocol
 

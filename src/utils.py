@@ -119,4 +119,41 @@ def per_class_accuracy(
     return out
 
 
-__all__ = ["load_config", "set_seed", "topk_accuracy", "per_class_accuracy"]
+def atomic_torch_save(payload: dict, path: Path) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        with temporary.open("wb") as stream:
+            torch.save(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def capture_rng_state(generators: dict[str, torch.Generator]) -> dict:
+    kind, keys, position, has_gauss, cached = np.random.get_state()
+    return {
+        "python": random.getstate(),
+        "numpy": (kind, keys.tolist(), position, has_gauss, cached),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+        "generators": {name: g.get_state() for name, g in generators.items()},
+    }
+
+
+def restore_rng_state(state: dict, generators: dict[str, torch.Generator]) -> None:
+    if state["generators"].keys() != generators.keys():
+        raise ValueError("Checkpoint and run use different random generators")
+    random.setstate(state["python"])
+    kind, keys, position, has_gauss, cached = state["numpy"]
+    np.random.set_state((kind, np.array(keys, dtype=np.uint32), position, has_gauss, cached))
+    torch.set_rng_state(state["torch"].cpu())
+    if state["cuda"]:
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+    for name, g in generators.items():
+        g.set_state(state["generators"][name].cpu())
+
+
+__all__ = ["load_config", "set_seed", "topk_accuracy", "per_class_accuracy",
+           "atomic_torch_save", "capture_rng_state", "restore_rng_state"]

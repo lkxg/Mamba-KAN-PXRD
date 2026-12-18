@@ -50,15 +50,13 @@ PatchTST 风格（43.5%）基线差距很大；但这两个基线并未调优，
 为 8），对于 103 个训练样本 ≤100 条的空间群来说很难拟合。这一结果作为负面结果
 保留，而不是删除。
 
-**稀疏峰推理是最有前景的方向。** 把布拉格峰显式编码成 token 的两个架构——
-`mx14_peakset_ls`（PeakSet 门控融合）与 `mx15_xrd_ctm_ls`（CNN + Mamba + 峰/间隙
-Transformer）——取得了最好的 macro-F1 和有竞争力的稀有类精度。这也是整个设计中
-真正属于晶体学、而非从视觉任务迁移而来的部分。
+**稀疏峰分支的净收益尚未证实。** `mx14_peakset_ls` 的 top-1 和 macro-F1 均低于
+`mx03_no_identity`；`mx15_xrd_ctm_ls` 的 macro-F1 略高，但 top-1 更低。架构差异和
+单种子结果不足以把提升归因于显式峰位建模。
 
 **长尾方法在 top-1 与稀有类精度之间的权衡非常陡峭。** τ=1.0 的 logit 调整交叉熵
 （`mx12_la_physaug`）取得了全研究最高的稀有类精度（55.7%），但整体 top-1 崩到
-14.1%。τ 未做扫描；在已训练的检查点上做事后（post-hoc）调整扫描是自然的下一步，
-且完全不需要重训。
+14.1%。这次训练同时启用了均匀标签平滑；事后校正扫描与重训不等价。
 
 ---
 
@@ -258,10 +256,12 @@ top-1 精度；空白单元格表示该实验早于此指标的引入。规范�
 MobileXRD 变体之间的差距（0.8336 / 0.8318 / 0.8292）落在换一个种子就可能重新排序
 的范围内。
 
-`mx12_la_physaug` 最清楚地展示了长尾权衡：用 τ=1.0 的 logit 调整交叉熵训练，把
-决策边界推向稀有类的幅度过大，整体精度崩溃，而稀有类精度成为全研究最高。注意：
-尽管配置 ID 里带 `physaug`，这一次运行实际关闭了信号增强——它是其配置注释中描述的
-"架构 + 损失"对照组。
+历史 `mx12_la_physaug` 同时使用 τ=1 的先验调整和 0.05 的均匀标签平滑，未开启信号增强。
+平滑为所有类分配概率下限，去除训练时的先验项后，低频类的原始分数可能被放大。
+没有单变量重训，不能将低准确率只归因于 τ。当前 mx12、mx13 的平滑系数已改为 0。
+
+上表沿用历史的 230 类 Macro-F1，不是去重后重训的结果。新版 `macro_f1` 只平均当前
+真实标签中出现的类别，`macro_f1_all` 保留全类别口径；二者都在全部 230 类中进行预测。
 
 `mx13_xrd_ctm` 有配置文件但还没有结果行。
 
@@ -288,21 +288,30 @@ python analysis/scripts/preprocess.py
 # 2. 生成分层划分（写入 splits/splits.csv）。
 python scripts/make_splits.py
 
-# 3. 训练单个配置。
-python scripts/train.py --config configs/mobile/mx03_no_identity.yaml
+# 3. 去掉完全重复的输入谱和标签冲突组，保留其余样本原划分归属。
+python scripts/make_splits.py --deduplicate-from splits/splits.csv
+python scripts/train.py --config configs/mobile/mx38_mixed_depth4.yaml
 
-# 4. 评估检查点。会在 <检查点目录>/eval_plots/ 下写出 metrics.json、
-#    逐类别 CSV 以及归一化混淆矩阵。
-python scripts/evaluate.py --checkpoint checkpoints/<run>/best.pt
+# 4. 默认评估验证集，结果写入 <检查点目录>/eval_plots/val/。冻结后才指定 --split test。
+python scripts/evaluate.py --checkpoint checkpoints/<run>/best.pt --split val
 
-# 5. 或端到端跑多个配置，结果行会追加到 experiments/results.md。
+# 5. 批量运行默认只训练与验证。冻结配置后才用 --with-test 评估测试集。
 python scripts/run_experiments.py --configs \
   configs/main/m01_mamba.yaml \
   configs/mobile/mx03_no_identity.yaml
 ```
 
-常用参数：`evaluate.py --split val` 用于保持测试集冻结，`--only-rare` 只评估稀有类
-样本，`--max-samples N` 用于冒烟测试。
+对普通交叉熵权重，`evaluate.py --split val --tau-sweep --val-splits splits/simpod_dedup.csv`
+在原验证集的去重子集上扫描 `logits - τ log π`，π 始终来自该权重的训练划分。
+`--only-rare` 仅评估稀有类，`--max-samples N` 用于冒烟测试，两者都不用于扫描。
+去重仅排除完全相同的模型输入，不保证不同划分之间没有相似晶体结构。
+
+mx27_clean_dedup、mx38、mx39 和 mx42 使用 5 轮 warmup；早停从第 30 轮起计数，
+patience=10、min_delta=0.0001。保存 `best.pt`（干净验证综合分）、`best_robust.pt`
+（固定扰动验证的同一综合分）和每个完整 epoch 的原子写入断点 `last.pt`。
+用原代码快照执行 `python scripts/train.py --resume <运行目录>/last.pt` 可恢复优化器、
+学习率进度、早停计数和随机流；异常中断时最多重做尚未保存的那一轮。
+`--stop-after-epoch N` 可在完整轮次后暂停且不压缩学习率日程。CUDA 核不保证逐位确定性。
 
 ## 目录结构
 
@@ -317,8 +326,8 @@ analysis/       预处理、数据集统计、分布可视化
 tests/          unittest 测试（目前只覆盖 XRD-CTM）
 ```
 
-配置使用简短的全局唯一 ID；YAML 文件名主干、`experiment.name` 与主 W&B tag 三者
-一致。`configs/README.md` 给出每个保留配置到其历史 ID 的映射。
+新配置的文件名、`experiment.name` 与主 W&B tag 一致；历史 mx27 文件保留原名，
+其运行名带 `_e100`。命名和对照说明见 `configs/README.md`。
 
 ## 实验规范
 

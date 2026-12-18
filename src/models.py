@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .coordinates import CU_KA, q_grid, two_theta_grid
 from .signal_residual import LocalSignalResidual1D
 
 try:
@@ -101,11 +102,9 @@ def _range_to_slice(
             f"coverage [{theta_min}, {theta_max}]"
         )
 
-    step = (theta_max - theta_min) / (signal_length - 1)
-    left = int(math.floor((start - theta_min) / step))
-    right = int(math.ceil((end - theta_min) / step)) + 1
-    left = max(0, min(signal_length - 1, left))
-    right = max(left + 1, min(signal_length, right))
+    angles = two_theta_grid(signal_length, theta_min, theta_max)
+    left = int(angles.searchsorted(start, side="right")) - 1
+    right = int(angles.searchsorted(end, side="left")) + 1
     return slice(left, right)
 
 
@@ -820,9 +819,9 @@ class _AnglePositionEncoding(nn.Module):
         mode = mode.lower()
         if mode not in {"angle_linear", "angle_mlp", "learned"}:
             raise ValueError("position encoding mode must be angle_linear, angle_mlp, or learned")
-        angles = torch.linspace(float(theta_start), float(theta_end), token_length)
-        angles = ((angles - float(theta_min)) / (float(theta_max) - float(theta_min))) * 2 - 1
-        self.register_buffer("angles", angles.unsqueeze(-1))
+        angles = torch.from_numpy(two_theta_grid(token_length, theta_start, theta_end))
+        angles = ((angles - theta_min) / (theta_max - theta_min)) * 2 - 1
+        self.register_buffer("angles", angles.float().unsqueeze(-1), persistent=False)
         self.mode = mode
         self.angle_proj: nn.Module | None
         if mode == "angle_linear":
@@ -921,6 +920,18 @@ class _TokenSequencePool(nn.Module):
         return pooled
 
 
+def _normalized_q_grid(
+    length: int, theta_min: float, theta_max: float, wavelength: float = CU_KA,
+) -> torch.Tensor:
+    q = q_grid(length, theta_min, theta_max, wavelength)
+    return torch.from_numpy(q / q[-1]).float()
+
+
+def _peak_gaps(q: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    adjacent = valid[:, :-1] & valid[:, 1:]
+    return q.diff(dim=1).masked_fill(~adjacent, 0.0)
+
+
 class _PeakSetBranch(nn.Module):
     """Sparse Bragg-peak set encoder complementing the dense branches.
 
@@ -969,13 +980,8 @@ class _PeakSetBranch(nn.Module):
         self.min_intensity = float(min_intensity)
         self.out_dim = int(out_dim)
 
-        # Q = 4π·sin(θ)/λ with θ = 2θ/2; positions are normalised by Q(θ_max)
-        # so lattice-scaling shifts stay affine across the token features.
-        positions = torch.arange(self.signal_length, dtype=torch.float32)
-        theta2 = theta_min + (theta_max - theta_min) * positions / (self.signal_length - 1)
-        q = 4.0 * math.pi * torch.sin(torch.deg2rad(theta2 / 2.0)) / float(wavelength)
-        q_max = 4.0 * math.pi * math.sin(math.radians(theta_max / 2.0)) / float(wavelength)
-        self.register_buffer("q_norm_grid", q / q_max)
+        q_norm = _normalized_q_grid(self.signal_length, theta_min, theta_max, wavelength)
+        self.register_buffer("q_norm_grid", q_norm, persistent=False)
 
         feature_dim = 8 + 2 * len(self._FOURIER_FREQS)
         self.embed = nn.Sequential(
@@ -1007,18 +1013,15 @@ class _PeakSetBranch(nn.Module):
         pooled = F.max_pool1d(
             x.unsqueeze(1), kernel_size=self.window, stride=1, padding=self.window // 2
         ).squeeze(1)
-        is_peak = (x >= pooled) & (x >= self.min_intensity)
+        nonflat = x.amax(dim=1, keepdim=True) > x.amin(dim=1, keepdim=True)
+        is_peak = (x >= pooled) & (x >= self.min_intensity) & nonflat
         scores = torch.where(is_peak, x, torch.zeros_like(x))
         k = min(self.num_peaks, length)
         vals, idx = scores.topk(k, dim=1)
         valid = vals > 0
-        idx = torch.where(valid, idx, torch.full_like(idx, length - 1))
-        idx, order = idx.sort(dim=1)
-        valid = valid.gather(1, order)
-        # Keep one token alive for degenerate all-flat inputs so that the
-        # attention mask never blanks out an entire row.
-        valid[:, 0] = True
-        return idx, valid
+        # 填充索引必须排在真实的末端峰之后。
+        idx = idx.masked_fill(~valid, length).sort(dim=1).values
+        return idx.clamp_max(length - 1), idx < length
 
     def _gather_signal(self, x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         return x.gather(1, idx.clamp(0, x.shape[1] - 1))
@@ -1043,8 +1046,9 @@ class _PeakSetBranch(nn.Module):
         curv_far = intensity - 0.5 * (
             self._gather_signal(x, idx - 8) + self._gather_signal(x, idx + 8)
         )
-        dq = q_pos.diff(dim=1, prepend=q_pos[:, :1])
-        dq_next = q_pos.diff(dim=1, append=q_pos[:, -1:])
+        gaps = _peak_gaps(q_pos, valid)
+        dq = F.pad(gaps, (1, 0))
+        dq_next = F.pad(gaps, (0, 1))
 
         feats = [
             q_pos,
@@ -1062,11 +1066,15 @@ class _PeakSetBranch(nn.Module):
         tokens = torch.stack(feats, dim=-1) * valid.unsqueeze(-1).to(dtype=x.dtype)
 
         tokens = self.embed(tokens)
-        tokens = self.encoder(tokens, src_key_padding_mask=~valid)
+        # 空谱仅给注意力留一个占位，不把它当作真实峰参与池化或融合。
+        padding = ~valid
+        padding[:, 0] = False
+        tokens = self.encoder(tokens, src_key_padding_mask=padding)
         tokens = self.encoder_norm(tokens)
         weights = valid.to(dtype=tokens.dtype).unsqueeze(-1)
         pooled = (tokens * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1.0)
-        return self.feature_norm(self.dropout(self.project(pooled)))
+        features = self.feature_norm(self.dropout(self.project(pooled)))
+        return features.masked_fill(~valid.any(dim=1, keepdim=True), 0.0)
 
 
 def _make_head(
@@ -2205,14 +2213,17 @@ class DualPlaneMambaClassifier(nn.Module):
         if self.wa_frontend not in _valid_frontends:
             raise ValueError(f"unknown wa_frontend: {self.wa_frontend!r}")
 
+        input_angles = two_theta_grid(self.in_dim, self.theta_min, self.theta_max)
+
         def make_branch(
             *,
-            branch_length: int,
+            span: slice,
             branch_d_model: int,
-            theta_range: Sequence[float],
             mamba_layers: int,
             frontend: str,
         ) -> nn.Module:
+            branch_length = span.stop - span.start
+            theta_range = input_angles[span.start], input_angles[span.stop - 1]
             if (
                 bool((downsample_signal_residual or {}).get("enabled", False))
                 and frontend != "learned_downsample"
@@ -2313,9 +2324,8 @@ class DualPlaneMambaClassifier(nn.Module):
 
         if self.use_sa:
             self.sa_branch = make_branch(
-                branch_length=self.sa_slice.stop - self.sa_slice.start,
+                span=self.sa_slice,
                 branch_d_model=sa_d_model,
-                theta_range=sa_range,
                 mamba_layers=sa_layers,
                 frontend=self.sa_frontend,
             )
@@ -2326,9 +2336,8 @@ class DualPlaneMambaClassifier(nn.Module):
 
         if self.use_wa:
             self.wa_branch = make_branch(
-                branch_length=self.wa_slice.stop - self.wa_slice.start,
+                span=self.wa_slice,
                 branch_d_model=wa_d_model,
-                theta_range=wa_range,
                 mamba_layers=wa_layers,
                 frontend=self.wa_frontend,
             )
@@ -2925,6 +2934,8 @@ class _XRDPeakTransformer(nn.Module):
         self,
         *,
         signal_length: int,
+        theta_min: float = 5.0,
+        theta_max: float = 90.0,
         feature_channels: int = 128,
         num_peaks: int = 128,
         detector_window: int = 11,
@@ -2955,10 +2966,8 @@ class _XRDPeakTransformer(nn.Module):
         self.prominence_window = int(prominence_window)
         self.min_prominence = float(min_prominence)
         self.feedback_sigma = float(feedback_sigma)
-        positions = torch.arange(self.signal_length, dtype=torch.float32)
-        theta2 = 5.0 + 85.0 * positions / (self.signal_length - 1)
-        q = torch.sin(torch.deg2rad(theta2 / 2.0))
-        self.register_buffer("q_norm_grid", q / q[-1])
+        q_norm = _normalized_q_grid(self.signal_length, theta_min, theta_max)
+        self.register_buffer("q_norm_grid", q_norm, persistent=False)
 
         peak_meta_dim = 8 + 2 * len(self._FOURIER_FREQS)
         gap_meta_dim = 5 + 2 * len(self._FOURIER_FREQS)
@@ -3012,6 +3021,7 @@ class _XRDPeakTransformer(nn.Module):
                 kernel_size=self.prominence_window,
                 stride=1,
                 padding=self.prominence_window // 2,
+                count_include_pad=False,
             ).squeeze(1)
             prominence = (x - baseline).clamp_min(0.0)
             candidates = (x >= local_max) & (
@@ -3020,13 +3030,9 @@ class _XRDPeakTransformer(nn.Module):
             scores = torch.where(candidates, prominence, torch.zeros_like(prominence))
             values, indices = scores.topk(min(self.num_peaks, length), dim=1)
             valid = values > 0
-            indices = torch.where(
-                valid,
-                indices,
-                torch.full_like(indices, length - 1),
-            )
-            indices, order = indices.sort(dim=1)
-            valid = valid.gather(1, order)
+            indices = indices.masked_fill(~valid, length).sort(dim=1).values
+            valid = indices < length
+            indices = indices.clamp_max(length - 1)
         return indices, valid, prominence
 
     def _make_features(
@@ -3044,17 +3050,16 @@ class _XRDPeakTransformer(nn.Module):
         prom = self._gather_signal(prominence, indices).clamp_min(0.0)
         q_pos = self.q_norm_grid[indices].to(dtype=x.dtype)
         pos_norm = indices.to(dtype=x.dtype) / max(length - 1, 1)
-        left_gap = torch.zeros_like(q_pos)
-        left_gap[:, 1:] = (q_pos[:, 1:] - q_pos[:, :-1]).clamp_min(0.0)
-        right_gap = torch.zeros_like(q_pos)
-        right_gap[:, :-1] = (q_pos[:, 1:] - q_pos[:, :-1]).clamp_min(0.0)
+        gap_delta = _peak_gaps(q_pos, valid)
+        left_gap = F.pad(gap_delta, (1, 0))
+        right_gap = F.pad(gap_delta, (0, 1))
         area = F.avg_pool1d(
             x.unsqueeze(1),
             kernel_size=11,
             stride=1,
             padding=5,
         ).squeeze(1)
-        area = self._gather_signal(area, indices).clamp_min(0.0)
+        area = self._gather_signal(area, indices).clamp_min(0.0).masked_fill(~valid, 0.0)
         area = area / area.amax(dim=1, keepdim=True).clamp_min(1.0e-6)
         prominence_order = prom.masked_fill(~valid, -1.0).argsort(
             dim=1,
@@ -3102,7 +3107,6 @@ class _XRDPeakTransformer(nn.Module):
 
         if k > 1:
             gap_q = 0.5 * (q_pos[:, :-1] + q_pos[:, 1:])
-            gap_delta = (q_pos[:, 1:] - q_pos[:, :-1]).clamp_min(0.0)
             gap_ratio = torch.log(
                 (intensity[:, :-1] + 1.0e-4)
                 / (intensity[:, 1:] + 1.0e-4)
@@ -3248,6 +3252,8 @@ class XRDCTMClassifier(nn.Module):
         *,
         in_dim: int = 10824,
         num_classes: int = 230,
+        theta_min: float = 5.0,
+        theta_max: float = 90.0,
         stem_channels: int = 64,
         cnn: dict | None = None,
         mamba: dict | None = None,
@@ -3315,6 +3321,8 @@ class XRDCTMClassifier(nn.Module):
         )
         self.peak_branch = _XRDPeakTransformer(
             signal_length=self.in_dim,
+            theta_min=theta_min,
+            theta_max=theta_max,
             feature_channels=feature_channels,
             num_peaks=int(peak_cfg.get("num_peaks", 128)),
             detector_window=int(peak_cfg.get("detector_window", 11)),
@@ -3488,13 +3496,14 @@ class BiGRUPatchClassifier(nn.Module):
         hidden_size: int = 256,
         num_layers: int = 2,
         dropout: float = 0.2,
+        patch_norm: bool = True,
     ) -> None:
         super().__init__()
         if patch_len <= 0 or stride <= 0:
             raise ValueError("patch_len and stride must be positive")
         self.patch_len = int(patch_len)
         self.stride = int(stride)
-        self.patch_norm = nn.LayerNorm(self.patch_len)
+        self.patch_norm = nn.LayerNorm(self.patch_len) if patch_norm else nn.Identity()
         self.patch_embed = nn.Linear(self.patch_len, d_model)
         self.gru = nn.GRU(
             input_size=d_model,
@@ -3538,6 +3547,7 @@ class PatchTSTClassifier(nn.Module):
         num_layers: int = 4,
         dim_feedforward: int = 512,
         dropout: float = 0.1,
+        patch_norm: bool = True,
     ) -> None:
         super().__init__()
         if patch_len <= 0 or stride <= 0:
@@ -3548,7 +3558,7 @@ class PatchTSTClassifier(nn.Module):
         self.stride = int(stride)
         num_patches = _num_patches(in_dim, self.patch_len, self.stride)
 
-        self.patch_norm = nn.LayerNorm(self.patch_len)
+        self.patch_norm = nn.LayerNorm(self.patch_len) if patch_norm else nn.Identity()
         self.patch_embed = nn.Linear(self.patch_len, d_model)
         self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches + 1, d_model))

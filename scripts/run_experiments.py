@@ -42,7 +42,8 @@ RESULT_COLUMNS = [
     "experiment",
     "test_acc1",
     "test_acc5",
-    "test_macro_f1",
+    "test_macro_f1_present",
+    "test_macro_f1_all",
     "test_rare_acc1",
 ]
 
@@ -140,6 +141,8 @@ def normalize_results_path(path: Path) -> Path:
 def normalize_result_row(row: dict[str, str]) -> dict[str, str]:
     """Return a row with exactly the current Markdown result columns."""
     normalized: dict[str, str] = {}
+    if "test_macro_f1" in row:
+        normalized["test_macro_f1_all"] = row["test_macro_f1"] or ""
     for key, value in row.items():
         if key in RESULT_COLUMNS:
             normalized[key] = "" if value is None else str(value)
@@ -363,13 +366,15 @@ def metrics_row(
         return {
             "test_acc1": format_metric(metrics.get("acc1")),
             "test_acc5": format_metric(metrics.get("acc5")),
-            "test_macro_f1": format_metric(metrics.get("macro_f1")),
+            "test_macro_f1_present": format_metric(metrics.get("macro_f1")) if "macro_f1_all" in metrics else "",
+            "test_macro_f1_all": format_metric(metrics.get("macro_f1_all", metrics.get("macro_f1"))),
             "test_rare_acc1": format_metric(metrics.get("rare_acc1")),
         }
     return {
         "test_acc1": fallback.get("acc1") or "",
         "test_acc5": fallback.get("acc5") or "",
-        "test_macro_f1": fallback.get("macro_f1") or "",
+        "test_macro_f1_present": fallback.get("macro_f1") or "",
+        "test_macro_f1_all": "",
         "test_rare_acc1": fallback.get("rare_acc1") or "",
     }
 
@@ -410,7 +415,16 @@ def main() -> None:
     ap.add_argument(
         "--skip-train",
         action="store_true",
-        help="Only evaluate latest checkpoints for the given configs.",
+        help="Use --with-test --skip-train to evaluate the latest saved checkpoints.",
+    )
+    stages = ap.add_mutually_exclusive_group()
+    stages.add_argument(
+        "--train-only", action="store_true",
+        help="Train and validate without evaluating the held-out test set (default).",
+    )
+    stages.add_argument(
+        "--with-test", action="store_true",
+        help="Explicitly evaluate the held-out test set after training.",
     )
     ap.add_argument(
         "--eval-max-samples",
@@ -446,7 +460,10 @@ def main() -> None:
     env.setdefault("WANDB_DIR", str(PROJECT_ROOT / "wandb"))
 
     results_path = normalize_results_path(Path(args.results))
-    rows: list[dict[str, str]] = load_existing_results(results_path)
+    if args.skip_train and not args.with_test:
+        ap.error("Testing saved checkpoints requires --skip-train --with-test")
+    run_test = args.with_test
+    rows: list[dict[str, str]] = load_existing_results(results_path) if run_test else []
     for config_path_str in resolve_config_paths(args.configs):
         config_path = Path(config_path_str)
         cfg = load_config(config_path)
@@ -462,12 +479,14 @@ def main() -> None:
                 train_log,
                 env,
             )
+            if not run_test:
+                continue
             best_path = newest_checkpoint(run_name, started_at)
         else:
             best_path = newest_checkpoint(run_name, 0.0)
 
         eval_log = Path(args.logs_dir) / f"{run_name}.eval.log"
-        eval_cmd = [sys.executable, "scripts/evaluate.py", "--checkpoint", str(best_path)]
+        eval_cmd = [sys.executable, "scripts/evaluate.py", "--checkpoint", str(best_path), "--split", "test"]
         eval_plot_dir = None
         if args.eval_plot_dir_root is not None:
             eval_plot_dir = Path(args.eval_plot_dir_root) / run_name

@@ -20,8 +20,10 @@ must not use it. After that chain finishes, migrate its final row to
 - Keep one row per experiment; reruns replace that row.
 - Prefer `checkpoints/<run>/eval_plots/metrics.json` over old Markdown tables.
 - An empty metric means the historical evaluation did not record it.
-- Broad exploration should rank models on validation data. Reserve repeated
-  test evaluation for frozen finalists.
+- Exploration ranks models on validation data. Evaluate the test set only for frozen finalists.
+- New tables distinguish `test_macro_f1_present` from `test_macro_f1_all`;
+  the historical `test_macro_f1` column uses the all-class denominator.
+- The batch runner does not evaluate test or update this table unless `--with-test` is passed.
 
 Run selected experiments with the canonical output paths:
 

@@ -96,6 +96,40 @@ def sparse_ticks(n: int, max_ticks: int = 40) -> np.ndarray:
     return ticks
 
 
+def macro_f1_metrics(y_true: np.ndarray, y_pred: np.ndarray, num_classes: int) -> dict:
+    present = np.unique(y_true)
+    if not len(present):
+        raise ValueError("No labeled samples to evaluate")
+    scores = f1_score(y_true, y_pred, labels=np.arange(num_classes), average=None, zero_division=0)
+    return {
+        "macro_f1": float(scores[present].mean()),
+        "macro_f1_all": float(scores.mean()),
+        "present_classes": int(len(present)),
+    }
+
+
+def posthoc_sweep(logits: torch.Tensor, y_true: np.ndarray, counts: np.ndarray, rare_classes: set[int]):
+    if np.any(counts <= 0):
+        raise ValueError("Post-hoc adjustment requires positive training counts for every class")
+    if not torch.isfinite(logits).all():
+        raise ValueError("Non-finite classification logits")
+    log_prior = logits.new_tensor(np.log(counts / counts.sum()))
+    rare = np.isin(y_true, list(rare_classes))
+    for step in range(11):
+        tau = step / 10
+        # 训练时加先验，普通 CE 模型的事后校正则减先验。
+        top = (logits - tau * log_prior).topk(min(5, len(counts)), dim=1).indices.cpu().numpy()
+        pred = top[:, 0]
+        hit = pred == y_true
+        yield {
+            "tau": tau, "n": len(y_true), "acc1": hit.mean(),
+            "acc5": (top == y_true[:, None]).any(axis=1).mean(),
+            **macro_f1_metrics(y_true, pred, len(counts)),
+            "rare_n": rare.sum(), "rare_acc1": hit[rare].mean() if rare.any() else None,
+            "nonrare_acc1": hit[~rare].mean() if (~rare).any() else None,
+        }
+
+
 @torch.no_grad()
 def evaluate_with_predictions(
     model: torch.nn.Module,
@@ -104,9 +138,11 @@ def evaluate_with_predictions(
     device: torch.device,
     *,
     rare_classes: set[int] | None = None,
+    sweep_logits: list[torch.Tensor] | None = None,
 ) -> tuple[StepStats, np.ndarray, np.ndarray, dict[str, list[float]]]:
     """Evaluate once while retaining labels needed for F1 and confusion matrix."""
     model.eval()
+    loss_fn.eval()
     total_loss = 0.0
     n = 0
     correct1 = 0
@@ -153,6 +189,8 @@ def evaluate_with_predictions(
         bsz = y.size(0)
         num_classes = logits.shape[1]
         topk = min(5, num_classes)
+        if sweep_logits is not None:
+            sweep_logits.append(logits.detach().float())
         top_values, top_idx = logits.float().topk(topk, dim=1)
         top_valid = torch.isfinite(top_values)
         pred = top_idx[:, 0]
@@ -332,8 +370,8 @@ def main() -> None:
     ap.add_argument(
         "--split",
         choices=["train", "val", "test"],
-        default="test",
-        help="评估的数据划分，默认 test",
+        default="val",
+        help="评估的数据划分，默认 val；冻结模型后显式指定 test",
     )
     ap.add_argument(
         "--only-rare",
@@ -363,9 +401,15 @@ def main() -> None:
         action="store_true",
         help="评估时禁用 pin_memory",
     )
+    ap.add_argument("--tau-sweep", action="store_true", help="仅在验证集上扫描事后先验校正 τ=0,0.1,…,1")
+    ap.add_argument("--val-splits", type=Path, help="验证时可指定原验证集的去重子集；先验仍取原训练集")
     args = ap.parse_args()
+    if (args.tau_sweep or args.val_splits) and args.split != "val":
+        ap.error("--tau-sweep and --val-splits require --split val")
+    if args.tau_sweep and (args.only_rare or args.max_samples is not None):
+        ap.error("Use the complete validation partition for --tau-sweep")
 
-    ckpt = torch.load(args.checkpoint, map_location="cpu")
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     cfg = ckpt["config"]
     set_seed(cfg["experiment"].get("seed", 42))
 
@@ -398,6 +442,13 @@ def main() -> None:
     )
 
     eval_rows = splits[args.split]
+    if args.val_splits:
+        subset = load_splits(args.val_splits)["val"]
+        if len(subset) == 0 or not np.isin(subset, eval_rows).all():
+            ap.error("--val-splits must select a nonempty subset of the checkpoint's validation rows")
+        eval_rows = subset
+    if args.tau_sweep and cfg["loss"]["name"].lower() != "label_smoothing":
+        ap.error("--tau-sweep expects an ordinary CE checkpoint, not an already adjusted loss")
     if args.only_rare:
         labels = labels_for_rows(labels_csv, eval_rows, task)
         eval_rows = eval_rows[np.isin(labels, list(rare_classes))]
@@ -464,29 +515,26 @@ def main() -> None:
     loss_fn = build_loss_from_config(
         cfg["loss"],
         class_counts=class_counts,
-    ).to(device)
+    ).to(device).eval()
     if hasattr(loss_fn, "set_class_weights") and "ldam_drw_active" in ckpt:
         enabled = bool(ckpt["ldam_drw_active"])
         loss_fn.set_class_weights(enabled)
         print(f"LDAM-DRW eval weights: {enabled}")
 
+    sweep_logits = [] if args.tau_sweep else None
     stats, y_true, y_pred, model_diagnostics = evaluate_with_predictions(
         model,
         eval_loader,
         loss_fn,
         device,
         rare_classes=rare_classes,
+        sweep_logits=sweep_logits,
     )
-    macro_f1 = f1_score(
-        y_true,
-        y_pred,
-        labels=np.arange(eval_ds.num_classes),
-        average="macro",
-        zero_division=0,
-    )
+    f1_metrics = macro_f1_metrics(y_true, y_pred, eval_ds.num_classes)
+    macro_f1 = f1_metrics["macro_f1"]
 
     parts = [
-        f"Test loss={stats.loss:.4f}",
+        f"{args.split.capitalize()} loss={stats.loss:.4f}",
         f"acc1={stats.acc1:.4f}",
         f"acc5={stats.acc5:.4f}",
         f"macro_f1={macro_f1:.4f}",
@@ -496,11 +544,15 @@ def main() -> None:
     parts.append(f"(N={stats.n})")
     print("  ".join(parts))
 
-    output_dir = (
-        Path(args.plot_dir)
-        if args.plot_dir is not None
-        else Path(args.checkpoint).resolve().parent / "eval_plots"
-    )
+    output_dir = Path(args.checkpoint).resolve().parent / "eval_plots"
+    if args.plot_dir is not None:
+        output_dir = Path(args.plot_dir)
+    elif args.split != "test" or args.only_rare or args.max_samples is not None:
+        output_dir /= args.split + ("_rare" if args.only_rare else "")
+        if args.max_samples is not None:
+            output_dir /= f"first_{args.max_samples}"
+        elif args.tau_sweep:
+            output_dir /= "tau_sweep"
     output_dir.mkdir(parents=True, exist_ok=True)
     cm = confusion_matrix(
         y_true,
@@ -516,8 +568,19 @@ def main() -> None:
         "loss": float(stats.loss),
         "acc1": float(stats.acc1),
         "acc5": float(stats.acc5),
-        "macro_f1": float(macro_f1),
+        **f1_metrics,
+        "train_splits_csv": cfg["data"]["splits_csv"],
+        "eval_splits_csv": str(args.val_splits or cfg["data"]["splits_csv"]),
     }
+    if sweep_logits is not None:
+        rows = list(posthoc_sweep(torch.cat(sweep_logits), y_true, class_counts, rare_classes))
+        if rows[0]["acc1"] != stats.acc1 or rows[0]["acc5"] != stats.acc5:
+            raise RuntimeError("Zero adjustment must match the original predictions")
+        with (output_dir / "tau_sweep.csv").open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"Saved validation sweep to {output_dir / 'tau_sweep.csv'}")
     if args.only_rare:
         metrics["only_rare"] = True
     if wa_mamba_backend:

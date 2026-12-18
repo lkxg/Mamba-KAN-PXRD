@@ -6,22 +6,26 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import math
 import sys
 import time
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from torch.utils.data import DataLoader, RandomSampler, WeightedRandomSampler
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data import (
+    ExperimentalAugment,
     PXRDDataset,
     build_augment_from_config,
     class_counts_for_rows,
+    fixed_perturbed_validation,
     labels_for_rows,
     load_splits,
 )
@@ -41,7 +45,7 @@ from src.training import (
     supervised_contrastive_config,
     train_one_epoch,
 )
-from src.utils import load_config, set_seed
+from src.utils import atomic_torch_save, capture_rng_state, load_config, restore_rng_state, set_seed
 
 
 def build_model(cfg: dict, *, in_dim: int, num_classes: int) -> torch.nn.Module:
@@ -250,15 +254,25 @@ def init_wandb(cfg: dict, run_dir: Path):
 
 def build_optimizer(
     cfg: dict,
-    params,
+    model: torch.nn.Module,
 ) -> torch.optim.Optimizer:
     """Build the AdamW optimizer used by all retained configs."""
     optim_cfg = cfg.get("optim", {})
     name = optim_cfg.get("name", "adamw").lower()
     if name != "adamw":
         raise ValueError(f"unsupported optimizer: {name!r}; expected 'adamw'")
+    decay, no_decay = [], []
+    for param_name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        leaf = param_name.rsplit(".", 1)[-1]
+        if (param.ndim <= 1 or leaf in {"bias", "A_log", "D", "dt_bias"}
+                or getattr(param, "_no_weight_decay", False)):
+            no_decay.append(param)
+        else:
+            decay.append(param)
     return torch.optim.AdamW(
-        params,
+        [{"params": decay}, {"params": no_decay, "weight_decay": 0.0}],
         lr=float(optim_cfg["lr"]),
         weight_decay=float(optim_cfg.get("weight_decay", 0.0)),
         betas=tuple(optim_cfg.get("betas", [0.9, 0.999])),
@@ -267,21 +281,73 @@ def build_optimizer(
     )
 
 
+def training_fingerprints(cfg: dict) -> dict[str, str]:
+    files = {str(p.relative_to(PROJECT_ROOT)): p for p in (PROJECT_ROOT / "src").glob("*.py")}
+    files["scripts/train.py"] = Path(__file__)
+    files.update(spectra=Path(cfg["data"]["root"]) / "pxrd.npy",
+                 labels=Path(cfg["data"]["root"]) / "labels.csv",
+                 splits=Path(cfg["data"]["splits_csv"]))
+    hashes = {}
+    for name, path in files.items():
+        with path.open("rb") as stream:
+            hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
 def main():
     """主训练流程。"""
     # ---------- 命令行参数解析 ----------
     ap = argparse.ArgumentParser(description="训练 PXRD 分类模型")
-    ap.add_argument("--config", required=True, help="YAML 配置文件路径")
+    ap.add_argument("--config", help="YAML 配置文件路径；恢复时可直接采用断点内的配置")
+    ap.add_argument("--resume", type=Path, help="从 last.pt 的下一轮恢复训练")
+    ap.add_argument("--stop-after-epoch", type=int, help="指定完整轮次后暂停，不改变学习率日程")
+    ap.add_argument("--clean-control", action="store_true", help="关闭实验扰动训练，保留同划分的两组验证")
     args = ap.parse_args()
+    if not args.config and not args.resume:
+        ap.error("Specify --config or --resume")
+    if args.resume and args.clean_control:
+        ap.error("Cannot change the training protocol while resuming")
+    resume = None
+    if args.resume:
+        resume = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if resume.get("resume_version") != 1:
+            ap.error("This is not a resumable last.pt; use the full training checkpoint")
+        if resume["training_complete"]:
+            ap.error("This run already finished or reached early stopping")
+        if args.config and load_config(args.config) != resume["config"]:
+            ap.error("Resume requires the original training configuration")
 
     # ---------- 加载配置并设置随机种子 ----------
-    cfg = load_config(args.config)
-    set_seed(cfg["experiment"].get("seed", 42))
+    cfg = resume["config"] if resume else load_config(args.config)
+    if args.clean_control:
+        if not cfg["data"].get("experimental_augmentation"):
+            ap.error("--clean-control requires experimental_augmentation")
+        cfg["data"].pop("experimental_augmentation")
+        cfg["experiment"]["name"] = "clean_control_" + cfg["experiment"]["name"]
+        wandb_cfg = cfg.get("logging", {}).get("wandb", {})
+        wandb_cfg["tags"] = [cfg["experiment"]["name"], "clean_control"]
+        wandb_cfg["notes"] = "Unaugmented control on the same deduplicated split."
+    seed = int(cfg["experiment"].get("seed", 42))
+    set_seed(seed)
 
     # ---------- 选择计算设备 ----------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     configure_backend(cfg, device)
     print(f"Device: {device}")
+    save_last = bool(cfg["checkpoint"].get("save_last", False))
+    save_best_robust = bool(cfg["checkpoint"].get("save_best_robust", False))
+    if args.stop_after_epoch is not None and (
+        not save_last or not 0 < args.stop_after_epoch <= int(cfg["train"]["epochs"])
+    ):
+        ap.error("--stop-after-epoch requires save_last and a valid epoch within the original schedule")
+    fingerprints = training_fingerprints(cfg) if save_last or resume else {}
+    if resume:
+        if fingerprints != resume["fingerprints"]:
+            ap.error("Training data, split or source code changed; resume from the original snapshot")
+        if device.type != resume["device_type"]:
+            ap.error("Resume requires the original device type")
+        if args.stop_after_epoch is not None and args.stop_after_epoch <= resume["epoch"] + 1:
+            ap.error("--stop-after-epoch must be later than the saved epoch")
 
     # ========== 数据加载 ==========
     # 加载预先划分好的训练/验证/测试集索引
@@ -295,11 +361,23 @@ def main():
     # 创建 PyTorch Dataset 对象
     train_ds = PXRDDataset(cfg["data"]["root"], rows=splits["train"], task=task)
     val_ds   = PXRDDataset(cfg["data"]["root"], rows=splits["val"],   task=task)
+    model_cfg = cfg["model"].get(cfg["model"]["name"].lower(), {})
+    theta_min = float(model_cfg.get("theta_min", 5.0))
+    theta_max = float(model_cfg.get("theta_max", 90.0))
     train_augment = build_augment_from_config(
-        cfg["data"].get("augment"),
-        signal_length=train_ds.signal_length,
+        cfg["data"].get("augment"), signal_length=train_ds.signal_length,
+        theta_min=theta_min, theta_max=theta_max,
     )
+    mode = cfg["data"].get("experimental_augmentation")
+    batch_augment = None
+    if mode:
+        if train_augment is not None:
+            raise ValueError("Use only one augmentation protocol per run")
+        batch_augment = ExperimentalAugment(mode, train_ds.signal_length, device, seed + 9000)
+        print(f"Experimental augmentation: {mode} (train only)")
     train_ds.transform = train_augment
+    if save_last and train_augment is not None and cfg["data"]["num_workers"] > 0:
+        raise ValueError("Resumable Dataset augmentation requires num_workers=0; batch augmentation is supported")
     if train_augment is not None:
         print("Augment: lattice_scale/intensity/broaden enabled (train only)")
     if len(train_ds) == 0:
@@ -339,6 +417,15 @@ def main():
         common["prefetch_factor"] = cfg["data"].get("prefetch_factor", 2)
 
     batch_size = int(cfg["data"]["batch_size"])
+    perturb_seed = cfg["data"].get("perturbed_val_seed")
+    shuffle_generator = None
+    if perturb_seed is not None or save_last:
+        shuffle_generator = torch.Generator().manual_seed(seed + 5000)
+    # 重建 worker 不应额外消耗打乱顺序或模型的随机流。
+    worker_generator = torch.Generator().manual_seed(seed + 6000) if save_last else shuffle_generator
+    val_generator = torch.Generator().manual_seed(seed + 7000) if save_last else None
+    if save_last and train_sampler is None:
+        train_sampler = RandomSampler(train_ds, generator=shuffle_generator)
 
     def make_train_loader(sampler):
         train_epoch_samples = len(sampler) if sampler is not None else len(train_ds)
@@ -348,13 +435,24 @@ def main():
             train_ds,
             shuffle=sampler is None,
             sampler=sampler,
+            generator=worker_generator,
             drop_last=drop_last,
             **common,
         )
 
     # 创建训练和验证数据加载器
     train_loader = make_train_loader(train_sampler)
-    val_loader   = DataLoader(val_ds,   shuffle=False, drop_last=False, **common)
+    val_loader = DataLoader(val_ds, shuffle=False, drop_last=False, generator=val_generator, **common)
+    perturbed_loader = None
+    if save_best_robust and perturb_seed is None:
+        raise ValueError("save_best_robust requires fixed perturbed validation")
+    if perturb_seed is not None:
+        print(f"Preparing fixed perturbed validation: seed={perturb_seed}, n={len(val_ds)}", flush=True)
+        perturbed_ds = fixed_perturbed_validation(val_ds, int(perturb_seed), theta_min, theta_max)
+        perturbed_loader = DataLoader(
+            perturbed_ds, batch_size=batch_size, shuffle=False, pin_memory=common["pin_memory"],
+            generator=torch.Generator().manual_seed(int(perturb_seed)),
+        )
 
     print(f"Task: {task}  num_classes={train_ds.num_classes}")
     print(f"  train: {len(train_ds):,}  |  val: {len(val_ds):,}")
@@ -394,7 +492,7 @@ def main():
     print(f"Loss: {loss_name}")
 
     # ========== 优化器和学习率调度器 ==========
-    optimizer = build_optimizer(cfg, raw_model.parameters())
+    optimizer = build_optimizer(cfg, raw_model)
     print(f"Optimizer: {cfg.get('optim', {}).get('name', 'adamw')}")
     print(f"AMP: enabled={device.type == 'cuda'} dtype=torch.bfloat16")
 
@@ -424,9 +522,9 @@ def main():
 
     # ========== W&B 日志记录设置 ==========
     run_name = cfg["experiment"]["name"]
-    run_id = f"{run_name}_{time.strftime('%Y%m%d_%H%M%S')}"
+    run_id = args.resume.resolve().parent.name if resume else f"{run_name}_{time.strftime('%Y%m%d_%H%M%S')}"
     run_dir = Path("runs") / run_id
-    ckpt_dir = Path(cfg["checkpoint"]["out_dir"]) / run_id
+    ckpt_dir = args.resume.resolve().parent if resume else Path(cfg["checkpoint"]["out_dir"]) / run_id
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     print(f"Checkpoints: {ckpt_dir}")
 
@@ -452,7 +550,50 @@ def main():
             f"min_delta={early_min_delta} start_epoch={early_start_epoch}"
         )
     epochs_without_improvement = 0
-    for epoch in range(epochs):
+    elapsed_training = 0.0
+    start_epoch = 0
+    stopping_score = best_score
+    best_robust_score = -float("inf")
+    random_generators = {
+        name: g for name, g in {
+            "shuffle": shuffle_generator, "worker": worker_generator,
+            "val_worker": val_generator,
+            "sampler": getattr(train_sampler, "generator", None),
+            "augmentation": batch_augment.generator if batch_augment is not None else None,
+            "perturbed_val": perturbed_loader.generator if perturbed_loader is not None else None,
+        }.items() if g is not None
+    }
+    if resume:
+        raw_model.load_state_dict(resume["model_state"], strict=True)
+        optimizer.load_state_dict(resume["optimizer_state"])
+        loss_fn.load_state_dict(resume["loss_state"], strict=True)
+        ldam_drw_active = resume["ldam_drw_active"]
+        if hasattr(loss_fn, "set_class_weights"):
+            loss_fn.set_class_weights(ldam_drw_active)
+        start_epoch = resume["epoch"] + 1
+        best_score = resume["best_score"]
+        best_robust_score = resume["best_robust_score"]
+        stopping_score = resume["stopping_score"]
+        epochs_without_improvement = resume["epochs_without_improvement"]
+        elapsed_training = resume["elapsed_training"]
+        if resume["scheduler_state"] != {"next_epoch": start_epoch, "total_epochs": epochs,
+                                          "warmup_epochs": warmup_epochs, "base_lr": base_lr, "min_lr": min_lr}:
+            raise ValueError("Checkpoint learning-rate schedule does not match the original run")
+        history_path = ckpt_dir / "validation.csv"
+        if history_path.exists():
+            with history_path.open(newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                fields = reader.fieldnames
+                history = [r for r in reader if int(r["epoch"]) <= start_epoch]
+            # 上次中断可能发生在日志写入后、last.pt 替换前。
+            with history_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(history)
+        restore_rng_state(resume["rng_state"], random_generators)
+        print(f"Resuming after epoch {start_epoch}; original schedule and patience restored", flush=True)
+        del resume
+    for epoch in range(start_epoch, epochs):
         epoch_num = epoch + 1
         if (
             ldam_drw_start_epoch is not None
@@ -491,7 +632,9 @@ def main():
             contrastive_temperature=contrastive_temperature,
             contrastive_embedding_key=contrastive_embedding_key,
             rare_classes=rare_classes,
+            batch_augment=batch_augment,
         )
+        elapsed_training += time.time() - t0
         # 在验证集上评估
         val_stats = evaluate(
             model,
@@ -500,6 +643,20 @@ def main():
             device,
             rare_classes=rare_classes,
         )
+        robustness = {}
+        if perturbed_loader is not None:
+            perturbed = evaluate(model, perturbed_loader, loss_fn, device, rare_classes=rare_classes)
+            robustness = {
+                "perturbed_acc1": perturbed.acc1,
+                "perturbed_acc5": perturbed.acc5,
+                "perturbed_macro_acc1": perturbed.macro_acc1,
+                "perturbed_rare_acc1": perturbed.rare_acc1,
+                "perturbed_balanced_acc1_macro": metric_value(
+                    train_stats, perturbed, "val_balanced_acc1_macro", cfg["checkpoint"],
+                ),
+                "acc1_gap": val_stats.acc1 - perturbed.acc1,
+                "train_elapsed_sec": elapsed_training,
+            }
         dt = time.time() - t0
 
         # 打印训练统计信息
@@ -514,6 +671,23 @@ def main():
             f"drw={'on' if ldam_drw_active else 'off'}",
             f"rare={val_stats.rare_acc1:.4f}",
         ]
+        if robustness:
+            extra_parts.append(
+                f"perturbed_acc1={robustness['perturbed_acc1']:.4f} "
+                f"perturbed_macro={robustness['perturbed_macro_acc1']:.4f}"
+            )
+            record = {
+                "epoch": epoch_num, "lr": lr, "train_loss": train_stats.loss,
+                "train_acc1": train_stats.acc1, "val_acc1": val_stats.acc1,
+                "val_acc5": val_stats.acc5, "val_macro_acc1": val_stats.macro_acc1,
+                "val_rare_acc1": val_stats.rare_acc1, "val_balanced_acc1_macro": balanced_score,
+                "epoch_time_sec": dt, **robustness,
+            }
+            with (ckpt_dir / "validation.csv").open("a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=record.keys())
+                if epoch_num == 1:
+                    writer.writeheader()
+                writer.writerow(record)
         if train_stats.contrastive_loss:
             extra_parts.append(
                 f"supcon={train_stats.contrastive_loss:.4f}"
@@ -548,56 +722,70 @@ def main():
                 "val_rare_acc1": val_stats.rare_acc1,
                 "val_balanced_acc1_macro": balanced_score,
                 "epoch_time_sec": dt,
+                **robustness,
             }, step=epoch + 1)
 
-        min_delta = early_min_delta if early_enabled else 0.0
-        if monitor_mode == "max":
-            is_better = score > best_score + min_delta
-        else:
-            is_better = score < best_score - min_delta
-
-        # 保存最佳模型（基于配置指定的验证指标）
+        if not math.isfinite(score):
+            raise ValueError(f"Non-finite checkpoint score: {monitor}={score}")
+        is_better = score > best_score if monitor_mode == "max" else score < best_score
+        # min_delta 只决定是否重置早停计数，不丢弃实际最好的权重。
+        significant = (score > stopping_score + early_min_delta if monitor_mode == "max"
+                       else score < stopping_score - early_min_delta)
+        if significant:
+            stopping_score = score
+            epochs_without_improvement = 0
+        elif early_enabled and epoch_num >= early_start_epoch:
+            epochs_without_improvement += 1
+        stopped_early = early_enabled and epochs_without_improvement >= early_patience
+        payload = {
+            "epoch": epoch, "model_state": raw_model.state_dict(), "config": cfg,
+            "val_acc1": val_stats.acc1, "val_acc5": val_stats.acc5,
+            "val_macro_acc1": val_stats.macro_acc1, "val_rare_acc1": val_stats.rare_acc1,
+            "val_balanced_acc1_macro": balanced_score, "rare_classes": sorted(rare_classes),
+            "rare_max_train_count": rare_max_count, "rare_min_train_count": rare_min_count,
+            "monitor": monitor, "monitor_score": score, "ldam_drw_active": ldam_drw_active,
+            **robustness,
+        }
         if is_better:
             best_score = score
-            epochs_without_improvement = 0
-
             if wandb_run is not None:
-                wandb_run.summary["best_epoch"] = epoch + 1
-                wandb_run.summary["best_monitor_score"] = best_score
-                wandb_run.summary[f"best_{monitor}"] = best_score
-                wandb_run.summary["best_val_acc1"] = val_stats.acc1
-                wandb_run.summary["best_val_acc5"] = val_stats.acc5
-                wandb_run.summary["best_val_macro_acc1"] = val_stats.macro_acc1
-                wandb_run.summary["best_val_rare_acc1"] = val_stats.rare_acc1
-                wandb_run.summary["best_val_balanced_acc1_macro"] = balanced_score
-
+                wandb_run.summary.update({
+                    "best_epoch": epoch_num, "best_monitor_score": best_score,
+                    f"best_{monitor}": best_score, "best_val_acc1": val_stats.acc1,
+                    "best_val_acc5": val_stats.acc5, "best_val_macro_acc1": val_stats.macro_acc1,
+                    "best_val_rare_acc1": val_stats.rare_acc1,
+                    "best_val_balanced_acc1_macro": balanced_score,
+                })
             if cfg["checkpoint"].get("save_best", True):
-                best_path = ckpt_dir / "best.pt"
-                torch.save({
-                    "epoch": epoch,
-                    "model_state": raw_model.state_dict(),
-                    "config": cfg,
-                    "val_acc1": val_stats.acc1,
-                    "val_acc5": val_stats.acc5,
-                    "val_macro_acc1": val_stats.macro_acc1,
-                    "val_rare_acc1": val_stats.rare_acc1,
-                    "val_balanced_acc1_macro": balanced_score,
-                    "rare_classes": sorted(rare_classes),
-                    "rare_max_train_count": rare_max_count,
-                    "rare_min_train_count": rare_min_count,
-                    "monitor": monitor,
-                    "monitor_score": score,
-                    "ldam_drw_active": ldam_drw_active,
-                }, best_path)
-        elif early_enabled and epoch + 1 >= early_start_epoch:
-            epochs_without_improvement += 1
-            if epochs_without_improvement >= early_patience:
-                print(
-                    f"Early stopping at epoch {epoch + 1}: "
-                    f"no {monitor} improvement for {early_patience} epochs.",
-                    flush=True,
-                )
-                break
+                atomic_torch_save(payload, ckpt_dir / "best.pt")
+        if robustness and save_best_robust:
+            robust_score = robustness["perturbed_balanced_acc1_macro"]
+            if not math.isfinite(robust_score):
+                raise ValueError("Non-finite perturbed validation score")
+            if robust_score > best_robust_score:
+                best_robust_score = robust_score
+                atomic_torch_save({**payload, "monitor": "perturbed_balanced_acc1_macro",
+                                   "monitor_score": robust_score}, ckpt_dir / "best_robust.pt")
+                if wandb_run is not None:
+                    wandb_run.summary.update({"best_robust_epoch": epoch_num, "best_robust_score": robust_score})
+        if save_last:
+            atomic_torch_save({
+                **payload, "resume_version": 1, "device_type": device.type,
+                "optimizer_state": optimizer.state_dict(), "loss_state": loss_fn.state_dict(),
+                "scheduler_state": {"next_epoch": epoch_num, "total_epochs": epochs,
+                                    "warmup_epochs": warmup_epochs, "base_lr": base_lr, "min_lr": min_lr},
+                "best_score": best_score, "best_robust_score": best_robust_score,
+                "stopping_score": stopping_score, "epochs_without_improvement": epochs_without_improvement,
+                "elapsed_training": elapsed_training, "rng_state": capture_rng_state(random_generators),
+                "fingerprints": fingerprints, "training_complete": stopped_early or epoch_num >= epochs,
+                "stopped_early": stopped_early,
+            }, ckpt_dir / "last.pt")
+        if stopped_early:
+            print(f"Early stopping at epoch {epoch_num}: no {monitor} improvement for {early_patience} epochs.", flush=True)
+            break
+        if args.stop_after_epoch is not None and epoch_num >= args.stop_after_epoch:
+            print(f"Paused after epoch {epoch_num}; continue with --resume {ckpt_dir / 'last.pt'}", flush=True)
+            break
 
     if wandb_run is not None:
         wandb_run.finish()

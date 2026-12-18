@@ -4,6 +4,14 @@
     "XY_RAW.zip": "c4944d7b95df4aec5a01710b258d8eec52f24cf63c4933d053b4e1add0a70e3a"
   },
   "gemmi_version": "0.7.5",
+  "scipy_version": "1.18.1",
+  "grid": "uniform_Q",
+  "q_range_inv_angstrom": [
+    0.3557947472440011,
+    5.7677306739690595
+  ],
+  "grid_wavelength_angstrom": 1.5406,
+  "interpolation": "CubicSpline on raw 2theta, not-a-knot, edge hold, negative overshoot clipped",
   "xy_total": 3051,
   "dif_total": 3042,
   "dif_txt": 3007,

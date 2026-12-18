@@ -16,8 +16,12 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+from scipy.interpolate import CubicSpline
+from scipy.ndimage import gaussian_filter1d
 from sklearn.model_selection import train_test_split
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, TensorDataset
+
+from .coordinates import q_grid, two_theta_grid
 
 
 # =====================================================================
@@ -30,9 +34,7 @@ class PXRDAugment:
 
     三种变换均不改变空间群标签：
 
-    1. 晶格等比缩放：所有 d 间距乘同一因子（sinθ' = s·sinθ），等价于晶格
-       常数各向同性变化。峰位间的比例关系和系统消光规律严格不变，
-       通过在 2θ 网格上按 sinθ 映射做线性插值重采样实现。
+    1. 晶格等比缩放：d 乘以 s 时峰位 Q 变为 Q/s，在等 Q 网格上做三次样条重采样。
     2. 强度扰动：随机 gamma 幂次 + 低频平滑包络，模拟择优取向/织构
        对相对峰强的影响（峰位不动）。
     3. 峰宽展宽：随机 σ 的高斯核卷积，模拟晶粒尺寸减小带来的峰形加宽。
@@ -83,27 +85,21 @@ class PXRDAugment:
         self.broaden_prob = float(broaden_prob)
         self.broaden_max_sigma = float(broaden_max_sigma)
 
-        theta2 = torch.linspace(theta_min, theta_max, self.signal_length)
-        self._sin_grid = torch.sin(torch.deg2rad(theta2 / 2.0))
+        self._q_grid = q_grid(self.signal_length, self.theta_min, self.theta_max)
 
     def _lattice_scale(self, x: torch.Tensor) -> torch.Tensor:
         delta = self.lattice_scale_delta
         s = float(torch.empty(1).uniform_(1.0 - delta, 1.0 + delta))
-        # 峰从 θ 移到 θ'（sinθ' = s·sinθ），因此网格点 θ_i 的新强度取自
-        # 源角度 sinθ_src = sinθ_i / s 处的旧强度。
-        src_sin = (self._sin_grid / s).clamp(-1.0, 1.0)
-        src_theta2 = torch.rad2deg(torch.asin(src_sin)) * 2.0
-        frac = (
-            (src_theta2 - self.theta_min)
-            / (self.theta_max - self.theta_min)
-            * (self.signal_length - 1)
-        )
-        lo = frac.floor().long().clamp(0, self.signal_length - 1)
-        hi = (lo + 1).clamp(0, self.signal_length - 1)
-        w = (frac - lo.to(frac.dtype)).clamp(0.0, 1.0)
-        out = x[lo] * (1.0 - w) + x[hi] * w
-        inside = (frac >= 0.0) & (frac <= self.signal_length - 1)
-        return out * inside.to(out.dtype)
+        if s == 1.0:
+            return x
+        # d' = s·d ⇒ I'(Q) = I(s·Q)；超出原始 Q 覆盖范围的点不生成虚假峰。
+        source_q = self._q_grid * s
+        inside = (source_q >= self._q_grid[0]) & (source_q <= self._q_grid[-1])
+        intensity = x.numpy()
+        spline = CubicSpline(self._q_grid, intensity, extrapolate=False)
+        out = np.zeros_like(intensity)
+        out[inside] = spline(source_q[inside]).clip(min=0.0)
+        return torch.from_numpy(out)
 
     def _intensity_perturb(self, x: torch.Tensor) -> torch.Tensor:
         low, high = self.gamma_range
@@ -150,6 +146,43 @@ class PXRDAugment:
         if peak > 0:
             x = x / peak
         return x
+
+
+class ExperimentalAugment:
+    """在训练批次上模拟实验扰动，独立采样以免改变 dropout 和样本顺序。"""
+
+    def __init__(self, mode: str, signal_length: int, device: torch.device, seed: int):
+        if mode not in {"noise", "background", "noise_background", "mixed"}:
+            raise ValueError(f"Unknown experimental augmentation: {mode}")
+        self.mode = mode
+        self.generator = torch.Generator(device=device).manual_seed(seed)
+        self.axis = torch.linspace(0, 1, signal_length, device=device)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        def draw():
+            return torch.rand((len(x), 1), device=x.device, generator=self.generator)
+
+        chance = draw()
+        # 背景对照也消耗相同随机数，确保与联合增强逐批使用同一掩码和背景幅值。
+        noise = torch.randn(x.shape, device=x.device, generator=self.generator)
+        noise = noise * (10 ** (-4 + 2 * draw()))
+        if self.mode == "mixed":
+            base = .065 * draw() + .07 * draw() * torch.exp(-self.axis * (2 + 10 * draw()))
+            blurred = F.avg_pool1d(x.unsqueeze(1), 11, stride=1, padding=5).squeeze(1)
+            profile = x + (blurred - x) * draw() + base
+            level = 400 + 3600 * draw()
+            counts = torch.poisson(profile * level, generator=self.generator) / level
+            # 25% 原谱、25% 白噪声、20% 背景与展宽、30% 再叠加泊松计数噪声。
+            out = torch.where(chance < .5, x + noise, torch.where(chance < .7, profile, counts))
+        else:
+            out = x
+            if self.mode in {"background", "noise_background"}:
+                out = out + .08 * (chance - .25).clamp_min(0)
+            if self.mode in {"noise", "noise_background"}:
+                out = out + noise
+        out = out.clamp_min(0)
+        out = out / out.amax(dim=1, keepdim=True).clamp_min(1.e-6)
+        return torch.where(chance < .25, x, out)
 
 
 def build_augment_from_config(
@@ -305,6 +338,31 @@ class PXRDDataset(Dataset):
         return int(self._X.shape[1])
 
 
+def fixed_perturbed_validation(
+    dataset: PXRDDataset, seed: int, theta_min: float = 5.0, theta_max: float = 90.0,
+) -> TensorDataset:
+    """只从干净验证行生成固定测量扰动，分块计算，避免每轮重复插值。"""
+    if dataset.transform is not None:
+        raise ValueError("Validation base must be unaugmented")
+    rng = np.random.default_rng(seed)
+    angles = two_theta_grid(dataset.signal_length, theta_min, theta_max)
+    native = np.linspace(theta_min, theta_max, round((theta_max - theta_min) * 100) + 1)
+    pos = np.linspace(0, 1, len(native))
+    fixed = np.empty((len(dataset), dataset.signal_length), dtype=np.float32)
+    targets = np.empty(len(dataset), dtype=np.int64)
+    for start in range(0, len(dataset), 32):
+        block = slice(start, min(start + 32, len(dataset)))
+        xs, ys = zip(*(dataset[i] for i in range(block.start, block.stop)))
+        raw = CubicSpline(angles, torch.stack(xs).numpy(), axis=1)(native).clip(min=0)
+        center = rng.uniform(.2, .8, (len(xs), 1))
+        background = .015 + .04 * np.exp(-8 * pos) + .035 * np.exp(-((pos - center) / .18) ** 2)
+        counts = rng.poisson(1100 * (gaussian_filter1d(raw, 2., axis=1) + background))
+        signal = CubicSpline(native, counts, axis=1)(angles).clip(min=0)
+        fixed[block] = (signal / signal.max(axis=1, keepdims=True)).astype(np.float16)
+        targets[block] = torch.stack(ys).numpy()
+    return TensorDataset(torch.from_numpy(fixed), torch.from_numpy(targets))
+
+
 # =====================================================================
 # 数据划分工具
 # =====================================================================
@@ -422,6 +480,8 @@ def load_splits(splits_csv: str | Path) -> dict[str, np.ndarray]:
     required = {"row", "split"}
     if not required.issubset(df.columns):
         raise ValueError(f"{splits_csv} must contain columns: {sorted(required)}")
+    if not df["row"].is_unique or df["row"].isna().any():
+        raise ValueError(f"{splits_csv} contains repeated or missing row IDs")
     unknown = sorted(set(df["split"]) - set(SPLIT_TO_ID))
     if unknown:
         raise ValueError(f"{splits_csv} contains unknown split values: {unknown}")

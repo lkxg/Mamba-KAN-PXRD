@@ -1,6 +1,7 @@
 """训练相关的工具函数：损失函数和训练/评估循环。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -200,17 +201,18 @@ class LogitAdjustedLoss(nn.Module):
             raise ValueError("tau must be non-negative")
         counts = _positive_class_counts(class_counts, name="logit_adjusted_ce")
         priors = counts / counts.sum()
-        adjustment = float(tau) * np.log(priors)
+        self.tau = float(tau)
+        adjustment = self.tau * np.log(priors)
         self.register_buffer(
             "adjustment", torch.tensor(adjustment, dtype=torch.float32)
         )
         self.label_smoothing = float(label_smoothing)
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if self.training and self.label_smoothing and self.tau > 0:
+            raise ValueError("logit_adjusted_ce with tau > 0 requires label_smoothing=0 for training")
         adjusted = logits + self.adjustment.to(dtype=logits.dtype, device=logits.device)
-        return F.cross_entropy(
-            adjusted, target, label_smoothing=self.label_smoothing
-        )
+        return F.cross_entropy(adjusted, target, label_smoothing=self.label_smoothing)
 
 
 def build_loss_from_config(
@@ -479,6 +481,7 @@ def train_one_epoch(
     contrastive_temperature: float = 0.1,
     contrastive_embedding_key: str = "embedding",
     rare_classes: set[int] | None = None,
+    batch_augment: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> StepStats:
     """训练一个 epoch。
 
@@ -494,6 +497,7 @@ def train_one_epoch(
         StepStats：包含当前 epoch 的训练统计信息
     """
     model.train()
+    loss_fn.train()
     total_loss = torch.zeros((), device=device)
     total_contrastive_loss = torch.zeros((), device=device)
     correct1 = torch.zeros((), dtype=torch.int64, device=device)
@@ -506,6 +510,8 @@ def train_one_epoch(
     for x, y in loader:
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
+        if batch_augment is not None:
+            x = batch_augment(x)
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(
             device_type=device.type,
@@ -578,6 +584,7 @@ def evaluate(
         StepStats：包含评估统计信息
     """
     model.eval()
+    loss_fn.eval()
     total_loss = torch.zeros((), device=device)
     correct1 = torch.zeros((), dtype=torch.int64, device=device)
     correct5 = torch.zeros((), dtype=torch.int64, device=device)

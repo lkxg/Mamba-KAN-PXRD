@@ -1,7 +1,8 @@
 # Configuration Catalog
 
-Experiment configs use a short, globally unique ID. The YAML filename stem,
-`experiment.name`, and the primary W&B tag are identical.
+New configs use a short, globally unique ID for the filename, `experiment.name`
+and primary W&B tag. Historical `mx27_depth4_b64.yaml` retains the run name
+`mx27_depth4_b64_e100` so its original runs remain identifiable.
 
 | Prefix | Directory | Scope |
 | --- | --- | --- |
@@ -15,7 +16,29 @@ Experiment configs use a short, globally unique ID. The YAML filename stem,
 `default_resnet`. Historical checkpoints, logs, and result rows keep their old
 IDs; this table maps each retained config to that historical ID.
 Evaluate an old checkpoint by passing its path directly to `scripts/evaluate.py`;
-`run_experiments.py --skip-train` searches for the current short run name.
+`run_experiments.py --skip-train --with-test` evaluates saved checkpoints by run name.
+The batch runner defaults to training and validation only.
+
+For the deduplicated protocol, run `python scripts/make_splits.py --deduplicate-from splits/splits.csv`.
+The new split excludes exact duplicates and conflicts, not all similar structures.
+`mx35`–`mx37` use noise, background, and both respectively; `mx38` and `mx39`
+use mixed augmentation at depths 4 and 8. Pass `--clean-control` to `scripts/train.py`
+for an unaugmented run. New training excludes biases, vector/scalar parameters and
+parameters marked `_no_weight_decay` from AdamW decay.
+
+`mx27_clean_dedup`, `mx38`, `mx39`, and `mx42` now use 5 warmup epochs and
+start counting 10-epoch early stopping at epoch 30 with min_delta=0.0001.
+They save `best.pt` (clean balanced accuracy), `best_robust.pt` (the same metric on
+fixed perturbed validation), and atomic epoch-boundary `last.pt` files. Resume with
+`python scripts/train.py --resume <run>/last.pt` using the original code snapshot;
+optimizer, schedule position, patience, and RNG states are restored. `--stop-after-epoch N`
+pauses without changing the configured schedule. An interrupted partial epoch is replayed.
+
+`b07`–`b10` share the data, augmentation and 100-epoch cap, not parameter count.
+They and `a16`/`a17` still retain the earlier 20-epoch warmup/epoch-60 stopping gate;
+align those settings before comparing against the restarted quartet.
+`b09` and `b10` retain raw patch amplitudes; `a16` uses head dimension 32, and `a17`
+uses independent bidirectional Mamba2 blocks with an MLP head. No ablation result is implied.
 
 | Config | Previous ID | Purpose |
 | --- | --- | --- |

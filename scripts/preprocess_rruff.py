@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import re
+import sys
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -13,10 +14,17 @@ from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
+from scipy.interpolate import CubicSpline
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.coordinates import CU_KA, q_grid, two_theta_grid
 
 
-ROOT = Path(__file__).resolve().parents[1] / "dataset" / "rruff"
-GRID = np.linspace(5.0, 90.0, 10824)
+ROOT = PROJECT_ROOT / "dataset" / "rruff"
+GRID = two_theta_grid(10824)
 ENDPOINT_TOLERANCE = 0.01
 SYSTEMS = ("Triclinic", "Monoclinic", "Orthorhombic", "Tetragonal", "Trigonal", "Hexagonal", "Cubic")
 POWDER_DESCRIPTIONS = {
@@ -125,16 +133,20 @@ def read_pattern(record: dict, body: bytes) -> np.ndarray:
     if step.max() > 0.05 + 1e-8:
         raise ValueError("large_angle_gap")
     record["edge_filled_points"] = int(np.count_nonzero((GRID < theta[0]) | (GRID > theta[-1])))
-    signal = np.interp(GRID, theta, intensity, left=intensity[0], right=intensity[-1])
-    if signal.min() < 0 or signal.max() == signal.min():
+    if intensity.min() < 0 or intensity.max() == intensity.min():
+        raise ValueError("invalid_intensity")
+    spline = CubicSpline(theta, intensity, extrapolate=False)
+    # 只截断样条在低计数处的负过冲，不用外推补齐端点。
+    signal = spline(GRID.clip(theta[0], theta[-1])).clip(min=0.0)
+    if signal.max() == signal.min():
         raise ValueError("invalid_intensity")
     return (signal / signal.max()).astype(np.float16)
 
 
-def main() -> None:
+def main(input_dir: Path) -> None:
     accepted, excluded, patterns = [], [], []
     seen = {}
-    with ZipFile(ROOT / "XY_RAW.zip") as xy, ZipFile(ROOT / "DIF.zip") as dif:
+    with ZipFile(input_dir / "XY_RAW.zip") as xy, ZipFile(input_dir / "DIF.zip") as dif:
         raw_files, references = index_files(xy), index_files(dif)
         dif_total = sum(not f.is_dir() for f in dif.infolist())
         for sample_id, filename in sorted(raw_files.items()):
@@ -178,11 +190,17 @@ def main() -> None:
     counts = labels.space_group.value_counts().sort_index()
     source_hashes = {}
     for name in ("DIF.zip", "XY_RAW.zip"):
-        with (ROOT / name).open("rb") as source:
+        with (input_dir / name).open("rb") as source:
             source_hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
+    q_min, q_max = q_grid(2)
     stats = {
         "source_sha256": source_hashes,
         "gemmi_version": version("gemmi"),
+        "scipy_version": version("scipy"),
+        "grid": "uniform_Q",
+        "q_range_inv_angstrom": [float(q_min), float(q_max)],
+        "grid_wavelength_angstrom": CU_KA,
+        "interpolation": "CubicSpline on raw 2theta, not-a-knot, edge hold, negative overshoot clipped",
         "xy_total": len(raw_files), "dif_total": dif_total, "dif_txt": len(references),
         "matched_ids": len(raw_files.keys() & references.keys()),
         "retained": len(accepted), "excluded": len(excluded),
@@ -218,8 +236,8 @@ if __name__ == "__main__":
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""运行：在项目根目录执行 python scripts/preprocess_rruff.py
-依赖：NumPy、pandas、Gemmi，版本见 requirements.txt。
-输入：dataset/rruff/ 下的 XY_RAW.zip 和 DIF.zip，无需解压，不使用 RRUFF.db。
+依赖：NumPy、SciPy、pandas、Gemmi，版本见 requirements.txt。
+输入：默认读取 dataset/ 下的 XY_RAW.zip 和 DIF.zip，无需解压，不使用 RRUFF.db。
 
 处理流程：
   1. 配对：按文件名中的完整样本编号（如 R080016-1）关联 XY 实测记录和 DIF 参考结构，
@@ -231,13 +249,14 @@ if __name__ == "__main__":
      排除标签缺失、无法解析或晶系冲突的样本，允许三方晶系采用六方晶胞表示。
   4. 清洗：排除非有限值、角度倒退或相邻角度间隔超过 0.05° 的谱线。相同角度的强度取均值。
      每端最多允许缺 {ENDPOINT_TOLERANCE}°，用最近端点的强度补齐，超过容差则排除。
-  5. 对齐：在 2θ = {GRID[0]:g}°–{GRID[-1]:g}° 上线性插值到 {len(GRID):,} 个等距点。不扣背景、不平滑。
-     排除含负值或恒定的信号，每条谱除以自身最大值，转为 float16 后按 SHA-256 去重。
+  5. 对齐：在 2θ = {GRID[0]:g}°–{GRID[-1]:g}° 内取 {len(GRID):,} 个等 Q 点（Q ∝ sin θ），反算各点 2θ。
+     对原始强度按实测 2θ 做三次样条插值，截断负过冲；不扣背景、不平滑，不按 DIF 波长移峰。
+     排除原始负值或恒定信号，每条谱除以自身最大值，转为 float16 后按 SHA-256 去重。
      完全相同的谱线若标签冲突则停止处理。
 
 输出：重新运行会更新 dataset/rruff/processed/ 中的五个文件。
   pxrd.npy 和 labels.csv 通过 row 对齐；metadata.csv 记录来源、端点补齐和重复角度合并情况。
   excluded.csv 每条仅记首个排除原因；statistics.json 保存源文件校验值、筛选统计及类别分布。""",
     )
-    parser.parse_args()
-    main()
+    parser.add_argument("--input-dir", type=Path, default=ROOT.parent, help="原始 ZIP 所在目录")
+    main(parser.parse_args().input_dir)

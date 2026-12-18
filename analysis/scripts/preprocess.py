@@ -28,7 +28,7 @@ OUT_DIR  = Path(r"d:/SimPOD/dataset")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # 常量定义
-INTENSITY_LEN = 10824   # PXRD 强度数据的长度（2θ = 5°-90°，步长约 0.008°）
+INTENSITY_LEN = 10824   # SIMPOD 强度在 Q 上等距，覆盖 2θ = 5°–90°
 CHUNK_SIZE    = 500     # 每个 worker 处理的文件批次大小
 
 # 晶系定义：名称、空间群范围下限、空间群范围上限

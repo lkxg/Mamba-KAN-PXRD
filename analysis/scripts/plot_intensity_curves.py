@@ -14,12 +14,16 @@
 """
 import json
 import random
+import sys
 import matplotlib.pyplot as plt
 import matplotlib as mpl
 import numpy as np
 import pandas as pd
 from pathlib import Path
 from scipy.signal import find_peaks
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.coordinates import two_theta_grid
 
 # 设置中文字体
 mpl.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS", "DejaVu Sans"]
@@ -103,8 +107,7 @@ def main():
         fid = str(row["ID"])
         sg = int(row["space_group"])
         y = load_intensities(fid)
-        # 生成 2θ 角度数组
-        x = np.linspace(TWO_THETA_MIN, TWO_THETA_MAX, len(y))
+        x = two_theta_grid(len(y), TWO_THETA_MIN, TWO_THETA_MAX)
         extreme_picks.append((name, cn, color, fid, sg, x, y))
         print(f"  {name:12s}  ID={fid}  SG={sg}")
 
