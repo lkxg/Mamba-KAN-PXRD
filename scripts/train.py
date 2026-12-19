@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import hashlib
 import math
@@ -281,6 +282,40 @@ def build_optimizer(
     )
 
 
+@torch.no_grad()
+def fixed_bn_inputs(train_ds, calibration, batch_size, device, mode):
+    n = int(calibration["num_samples"])
+    seed = int(calibration["seed"])
+    if not 0 < n <= len(train_ds) or n % batch_size:
+        raise ValueError("BN calibration requires full batches sampled without replacement from train")
+    if train_ds.transform is not None:
+        raise ValueError("BN calibration requires a deterministic dataset before batch augmentation")
+    indices = torch.randperm(len(train_ds), generator=torch.Generator().manual_seed(seed))[:n]
+    # Match the training mixture without advancing the training augmentation stream.
+    augment = ExperimentalAugment(mode, train_ds.signal_length, device, seed + 1) if mode else None
+    batches = []
+    for group in indices.split(batch_size):
+        x = torch.stack([train_ds[i][0] for i in group.tolist()]).to(device)
+        batches.append(augment(x) if augment is not None else x)
+    return batches
+
+
+@torch.no_grad()
+def calibrated_model(model, batches):
+    calibrated = copy.deepcopy(model).eval()
+    layers = [m for m in calibrated.modules() if isinstance(m, torch.nn.BatchNorm1d)]
+    if not layers:
+        raise ValueError("BN calibration requested for a model without BatchNorm1d")
+    for layer in layers:
+        layer.reset_running_stats()
+        layer.momentum = None
+        layer.train()
+    for x in batches:
+        with torch.amp.autocast(x.device.type, dtype=torch.bfloat16, enabled=x.is_cuda):
+            calibrated(x)
+    return calibrated.eval()
+
+
 def training_fingerprints(cfg: dict) -> dict[str, str]:
     files = {str(p.relative_to(PROJECT_ROOT)): p for p in (PROJECT_ROOT / "src").glob("*.py")}
     files["scripts/train.py"] = Path(__file__)
@@ -454,6 +489,11 @@ def main():
             generator=torch.Generator().manual_seed(int(perturb_seed)),
         )
 
+    bn_inputs = None
+    if "bn_calibration" in cfg:
+        bn_inputs = fixed_bn_inputs(train_ds, cfg["bn_calibration"], batch_size, device, mode)
+        print(f"BN calibration: {len(bn_inputs) * batch_size} fixed training spectra, augmentation={mode}")
+
     print(f"Task: {task}  num_classes={train_ds.num_classes}")
     print(f"  train: {len(train_ds):,}  |  val: {len(val_ds):,}")
     print(f"Sampler: {sampler_name}")
@@ -531,6 +571,27 @@ def main():
     wandb_run = init_wandb(cfg, run_dir)
     if wandb_run is not None:
         print(f"W&B: {wandb_run.url}")
+
+    def validate(candidate, train_stats):
+        clean = evaluate(candidate, val_loader, loss_fn, device, rare_classes=rare_classes)
+        results = {"val": clean}
+        if perturbed_loader is not None:
+            results["perturbed"] = evaluate(candidate, perturbed_loader, loss_fn, device, rare_classes=rare_classes)
+        values = {}
+        for prefix, stats in results.items():
+            values.update({
+                f"{prefix}_loss": stats.loss,
+                f"{prefix}_acc1": stats.acc1,
+                f"{prefix}_acc5": stats.acc5,
+                f"{prefix}_macro_acc1": stats.macro_acc1,
+                f"{prefix}_rare_acc1": stats.rare_acc1,
+                f"{prefix}_balanced_acc1_macro": metric_value(
+                    train_stats, stats, "val_balanced_acc1_macro", cfg["checkpoint"],
+                ),
+            })
+        if perturbed_loader is not None:
+            values["acc1_gap"] = clean.acc1 - results["perturbed"].acc1
+        return clean, values
 
     # ========== 训练循环 ==========
     best_score = -float("inf") if monitor_mode == "max" else float("inf")
@@ -635,53 +696,34 @@ def main():
             batch_augment=batch_augment,
         )
         elapsed_training += time.time() - t0
-        # 在验证集上评估
-        val_stats = evaluate(
-            model,
-            val_loader,
-            loss_fn,
-            device,
-            rare_classes=rare_classes,
-        )
-        robustness = {}
-        if perturbed_loader is not None:
-            perturbed = evaluate(model, perturbed_loader, loss_fn, device, rare_classes=rare_classes)
-            robustness = {
-                "perturbed_acc1": perturbed.acc1,
-                "perturbed_acc5": perturbed.acc5,
-                "perturbed_macro_acc1": perturbed.macro_acc1,
-                "perturbed_rare_acc1": perturbed.rare_acc1,
-                "perturbed_balanced_acc1_macro": metric_value(
-                    train_stats, perturbed, "val_balanced_acc1_macro", cfg["checkpoint"],
-                ),
-                "acc1_gap": val_stats.acc1 - perturbed.acc1,
-                "train_elapsed_sec": elapsed_training,
-            }
+        selection_model = raw_model
+        val_stats, metrics = validate(model, train_stats)
+        if bn_inputs is not None:
+            raw_metrics = {f"raw_{key}": value for key, value in metrics.items()}
+            selection_model = calibrated_model(raw_model, bn_inputs)
+            val_stats, metrics = validate(selection_model, train_stats)
+            metrics.update(raw_metrics)
+        metrics["train_elapsed_sec"] = elapsed_training
         dt = time.time() - t0
 
         # 打印训练统计信息
-        balanced_score = metric_value(
-            train_stats,
-            val_stats,
-            "val_balanced_acc1_macro",
-            cfg["checkpoint"],
-        )
+        balanced_score = metrics["val_balanced_acc1_macro"]
         score = metric_value(train_stats, val_stats, monitor, cfg["checkpoint"])
         extra_parts = [
             f"drw={'on' if ldam_drw_active else 'off'}",
             f"rare={val_stats.rare_acc1:.4f}",
         ]
-        if robustness:
+        if bn_inputs is not None:
+            extra_parts.append(f"raw_val_acc1={metrics['raw_val_acc1']:.4f} bn_calibrated=on")
+        if perturbed_loader is not None:
             extra_parts.append(
-                f"perturbed_acc1={robustness['perturbed_acc1']:.4f} "
-                f"perturbed_macro={robustness['perturbed_macro_acc1']:.4f}"
+                f"perturbed_acc1={metrics['perturbed_acc1']:.4f} "
+                f"perturbed_macro={metrics['perturbed_macro_acc1']:.4f}"
             )
+        if perturbed_loader is not None or bn_inputs is not None:
             record = {
                 "epoch": epoch_num, "lr": lr, "train_loss": train_stats.loss,
-                "train_acc1": train_stats.acc1, "val_acc1": val_stats.acc1,
-                "val_acc5": val_stats.acc5, "val_macro_acc1": val_stats.macro_acc1,
-                "val_rare_acc1": val_stats.rare_acc1, "val_balanced_acc1_macro": balanced_score,
-                "epoch_time_sec": dt, **robustness,
+                "train_acc1": train_stats.acc1, "epoch_time_sec": dt, **metrics,
             }
             with (ckpt_dir / "validation.csv").open("a", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=record.keys())
@@ -715,14 +757,8 @@ def main():
                 "train_acc5": train_stats.acc5,
                 "train_contrastive_loss": train_stats.contrastive_loss,
                 "train_contrastive_weight": contrastive_weight,
-                "val_loss": val_stats.loss,
-                "val_acc1": val_stats.acc1,
-                "val_acc5": val_stats.acc5,
-                "val_macro_acc1": val_stats.macro_acc1,
-                "val_rare_acc1": val_stats.rare_acc1,
-                "val_balanced_acc1_macro": balanced_score,
                 "epoch_time_sec": dt,
-                **robustness,
+                **metrics,
             }, step=epoch + 1)
 
         if not math.isfinite(score):
@@ -738,13 +774,11 @@ def main():
             epochs_without_improvement += 1
         stopped_early = early_enabled and epochs_without_improvement >= early_patience
         payload = {
-            "epoch": epoch, "model_state": raw_model.state_dict(), "config": cfg,
-            "val_acc1": val_stats.acc1, "val_acc5": val_stats.acc5,
-            "val_macro_acc1": val_stats.macro_acc1, "val_rare_acc1": val_stats.rare_acc1,
-            "val_balanced_acc1_macro": balanced_score, "rare_classes": sorted(rare_classes),
+            "epoch": epoch, "model_state": selection_model.state_dict(), "config": cfg,
+            "bn_calibrated": bn_inputs is not None, "rare_classes": sorted(rare_classes),
             "rare_max_train_count": rare_max_count, "rare_min_train_count": rare_min_count,
             "monitor": monitor, "monitor_score": score, "ldam_drw_active": ldam_drw_active,
-            **robustness,
+            **metrics,
         }
         if is_better:
             best_score = score
@@ -758,8 +792,8 @@ def main():
                 })
             if cfg["checkpoint"].get("save_best", True):
                 atomic_torch_save(payload, ckpt_dir / "best.pt")
-        if robustness and save_best_robust:
-            robust_score = robustness["perturbed_balanced_acc1_macro"]
+        if save_best_robust:
+            robust_score = metrics["perturbed_balanced_acc1_macro"]
             if not math.isfinite(robust_score):
                 raise ValueError("Non-finite perturbed validation score")
             if robust_score > best_robust_score:
@@ -770,7 +804,9 @@ def main():
                     wandb_run.summary.update({"best_robust_epoch": epoch_num, "best_robust_score": robust_score})
         if save_last:
             atomic_torch_save({
-                **payload, "resume_version": 1, "device_type": device.type,
+                # Resume from the training BN buffers, not the evaluation-only copy.
+                **payload, "model_state": raw_model.state_dict(), "bn_calibrated": False,
+                "resume_version": 1, "device_type": device.type,
                 "optimizer_state": optimizer.state_dict(), "loss_state": loss_fn.state_dict(),
                 "scheduler_state": {"next_epoch": epoch_num, "total_epochs": epochs,
                                     "warmup_epochs": warmup_epochs, "base_lr": base_lr, "min_lr": min_lr},

@@ -34,6 +34,14 @@ fixed perturbed validation), and atomic epoch-boundary `last.pt` files. Resume w
 optimizer, schedule position, patience, and RNG states are restored. `--stop-after-epoch N`
 pauses without changing the configured schedule. An interrupted partial epoch is replayed.
 
+`mx38`, `mx39` and `mx42` use peak LR `1.5e-4`. Before each validation they
+re-estimate BatchNorm on a separate model copy with the same 8,192 training
+spectra and a fixed realization of the training mixture (independent seed).
+`val_*` and `perturbed_*` are calibrated; `raw_*` records both uncalibrated
+passes. Both best checkpoints store calibrated buffers. `last.pt` retains
+the original buffers for resume. `mx27_clean_dedup` remains uncalibrated at
+`3e-4`, so comparisons with it do not isolate augmentation alone.
+
 `b07`–`b10` share the data, augmentation and 100-epoch cap, not parameter count.
 They and `a16`/`a17` still retain the earlier 20-epoch warmup/epoch-60 stopping gate;
 align those settings before comparing against the restarted quartet.

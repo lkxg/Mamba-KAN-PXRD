@@ -84,15 +84,30 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(cfg['data']['experimental_augmentation'], mode)
             self.assertEqual(cfg['data']['splits_csv'], 'splits/simpod_dedup.csv')
             self.assertEqual(cfg['data']['perturbed_val_seed'], 12789)
-            for k in ('model', 'optim', 'loss', 'train'):
+            for k in ('model', 'loss', 'train'):
                 self.assertEqual(cfg[k], original[k])
             if number >= 38:
+                self.assertEqual(cfg['optim'], {**original['optim'], 'lr': 1.5e-4})
+                self.assertEqual(cfg['bn_calibration'], {'num_samples': 8192, 'seed': 702839})
                 self.assertEqual(cfg['scheduler']['warmup_epochs'], 5)
                 self.assertEqual(cfg['early_stopping'], {'enabled': True, 'start_epoch': 30, 'patience': 10, 'min_delta': .0001})
                 self.assertTrue(cfg['checkpoint']['save_best_robust'] and cfg['checkpoint']['save_last'])
             else:
-                for k in ('scheduler', 'early_stopping', 'checkpoint'):
+                self.assertNotIn('bn_calibration', cfg)
+                for k in ('optim', 'scheduler', 'early_stopping', 'checkpoint'):
                     self.assertEqual(cfg[k], original[k])
+
+    def test_peak_fusion_matches_calibrated_depth4(self):
+        root = Path(__file__).resolve().parents[1] / 'configs/mobile'
+        base = load_config(root / 'mx38_mixed_depth4.yaml')
+        fusion = load_config(root / 'mx42_peak_fusion_depth4.yaml')
+        self.assertTrue(fusion['model']['dual_plane_mamba'].pop('peak_branch')['enabled'])
+        for key in ('data', 'model', 'bn_calibration', 'optim', 'scheduler', 'train',
+                    'early_stopping', 'loss', 'checkpoint'):
+            self.assertEqual(fusion[key], base[key])
+        clean = load_config(root / 'mx27_clean_dedup.yaml')
+        self.assertEqual(clean['optim']['lr'], 3e-4)
+        self.assertNotIn('bn_calibration', clean)
 
 
 if __name__ == '__main__':

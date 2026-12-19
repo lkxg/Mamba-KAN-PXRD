@@ -106,8 +106,10 @@ class TrainingTests(unittest.TestCase):
         for path in paths:
             cfg = load_config(path)
             self.assertEqual(cfg['experiment']['name'], path.stem)
-            for key in ('data','optim','loss','train'):
+            for key in ('data','loss','train'):
                 self.assertEqual(cfg[key], base[key])
+            self.assertEqual(cfg['optim'], {**base['optim'], 'lr': 3e-4})
+            self.assertNotIn('bn_calibration', cfg)
             self.assertEqual(cfg['scheduler']['warmup_epochs'], 20)
             self.assertEqual(cfg['early_stopping']['start_epoch'], 60)
             self.assertEqual(cfg['checkpoint']['monitor'], base['checkpoint']['monitor'])

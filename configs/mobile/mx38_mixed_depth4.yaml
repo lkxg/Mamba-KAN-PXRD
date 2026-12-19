@@ -39,9 +39,13 @@ model:
       chunk_size: 256
       dropout: 0.05
 
+bn_calibration:
+  num_samples: 8192
+  seed: 702839
+
 optim:
   name: adamw
-  lr: 3.0e-4
+  lr: 1.5e-4
   weight_decay: 1.0e-3
   betas: [0.9, 0.999]
 
